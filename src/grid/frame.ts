@@ -1,0 +1,229 @@
+// computeFrame(state): the immutable frame the views render. Pure: reads the state, writes nothing.
+
+import { COUNT, LEVELS, clamp, gapFor, mod } from "./constants";
+import { Z_EPS, geometry, layout, lowerBound } from "./layout";
+import type { GridState, Rect } from "./state";
+
+/** One tile, in its plane's own coordinates. */
+export interface Tile {
+  /** The identity of the cell, stable while the window slides under it. */
+  key: string;
+  index: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** One scaled, clipped mosaic. */
+export interface Plane {
+  key: string;
+  level: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  sx: number;
+  sy: number;
+  opacity: number;
+  tiles: Tile[];
+}
+
+/** The anchored photograph, painted last and fully opaque, in screen points. */
+export interface Focal {
+  index: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface Ring {
+  index: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color: string;
+}
+
+export interface Frame {
+  planes: Plane[];
+  focal: Focal | null;
+  ring: Ring | null;
+  /** The hit-test list, in paint order. */
+  rects: Rect[];
+  /** Which record the date HUD shows. */
+  dateIndex: number;
+  z: number;
+  level: number;
+  columns: number;
+  morphing: boolean;
+  /** The frame loop must keep running while a ring fades. */
+  ringAlive: boolean;
+}
+
+/** Build one plane from a level, the screen point and scale it is pinned at, and an opacity. */
+function makePlane(
+  level: number, tx: number, ty: number, sx: number, sy: number, alpha: number,
+  W: number, H: number, pads: readonly number[], rects: Rect[],
+): Plane | null {
+  if (alpha < 0.001) return null;
+  const c = LEVELS[level];
+  const gap = gapFor(c);
+
+  // The visible window, in the level's own coordinates, with a margin around it.
+  const x0 = (0 - tx) / sx;
+  const x1 = (W - tx) / sx;
+  const y0 = (0 - ty) / sy;
+  const y1 = (H - ty) / sy;
+  const mx = (W * 0.1) / sx;
+  const my = (H * 0.2) / sy;
+  const wx0 = x0 - mx;
+  const wy0 = y0 - my;
+  const ww = (x1 - x0) + 2 * mx;
+  const wh = (y1 - y0) + 2 * my;
+
+  const tiles: Tile[] = [];
+  // The key names the cell in the level's own coordinates, so a tile that stays
+  // in the window keeps its view: nothing per-frame (no left, top or size) is in it.
+  const push = (i: number, key: string, bx: number, by: number, bw: number, bh: number) => {
+    const screenX = tx + bx * sx;
+    const screenY = ty + by * sy;
+    const screenW = bw * sx;
+    const screenH = bh * sy;
+    if (screenY + screenH < -2 || screenY > H + 2) return;
+    if (screenX + screenW < -2 || screenX > W + 2) return;
+    tiles.push({ key, index: i, left: bx - wx0, top: by - wy0, width: bw, height: bh });
+    rects.push({ index: i, x: screenX, y: screenY, w: screenW, h: screenH });
+  };
+
+  if (c === 1) {
+    const start = lowerBound(wy0, W);
+    const end = lowerBound(wy0 + wh, W) + 2;
+    const first = Math.max(0, start);
+    const last = Math.min(COUNT, end);
+    for (let i = first; i < last; i++) {
+      const p = layout(i, level, W, pads);
+      push(i, "L" + level + ":i" + i, p.x, p.y, p.w, p.h);
+    }
+  } else {
+    const pitch = (W + gap) / c;
+    const r0 = Math.floor(wy0 / pitch);
+    const r1 = Math.floor((wy0 + wh) / pitch);
+    const c0 = Math.floor(wx0 / pitch);
+    const c1 = Math.floor((wx0 + ww) / pitch);
+    const size = pitch - gap;
+    for (let row = r0; row <= r1; row++) {
+      for (let col = c0; col <= c1; col++) {
+        const i = row * c + col - pads[level];
+        if (i < 0 || i >= COUNT) continue;
+        push(i, "L" + level + ":r" + row + ":c" + col, col * pitch, row * pitch, size, size);
+      }
+    }
+  }
+
+  return {
+    key: "plane-" + level,
+    level,
+    left: wx0 * sx + tx,
+    top: wy0 * sy + ty,
+    width: ww,
+    height: wh,
+    sx,
+    sy,
+    opacity: alpha,
+    tiles,
+  };
+}
+
+/** Hit test the rects: the topmost rect under the point, else the nearest centre. */
+export function hitTest(rects: readonly Rect[], x: number, y: number): Rect | null {
+  for (let j = rects.length - 1; j >= 0; j--) {
+    const p = rects[j];
+    if (x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h) return p;
+  }
+  let best: Rect | null = null;
+  let dist = Infinity;
+  for (const p of rects) {
+    const dx = p.x + p.w * 0.5 - x;
+    const dy = p.y + p.h * 0.5 - y;
+    const d = dx * dx + dy * dy;
+    if (d < dist) { dist = d; best = p; }
+  }
+  return best;
+}
+
+export function computeFrame(state: GridState, now: number): Frame {
+  const { W, H, z, scroll, panX, pads, anchor } = state;
+  const rects: Rect[] = [];
+  const planes: Plane[] = [];
+  let focal: Focal | null = null;
+
+  const a = Math.floor(z);
+  const b = Math.min(a + 1, 4);
+  const t = z - a;
+
+  if (anchor && t > Z_EPS && t < 1 - Z_EPS) {
+    const p = geometry(anchor.index, z, W, pads);
+    const fx = p.x + panX;
+    const fy = p.y - scroll;
+    const crossfade = t * t * (3 - 2 * t);
+
+    const f = layout(anchor.index, b, W, pads);
+    const sxB = p.w / f.w;
+    const syB = p.h / f.h;
+    const planeB = makePlane(b, fx - f.x * sxB, fy - f.y * syB, sxB, syB, 1, W, H, pads, rects);
+    if (planeB) planes.push(planeB);
+
+    const g = layout(anchor.index, a, W, pads);
+    const sxA = p.w / g.w;
+    const syA = p.h / g.h;
+    const planeA = makePlane(a, fx - g.x * sxA, fy - g.y * syA, sxA, syA, 1 - crossfade, W, H, pads, rects);
+    if (planeA) planes.push(planeA);
+
+    focal = { index: anchor.index, x: fx, y: fy, w: p.w, h: p.h };
+    rects.push({ index: anchor.index, x: fx, y: fy, w: p.w, h: p.h });
+  } else {
+    const level = Math.round(z);
+    const plane = makePlane(level, panX, -scroll, 1, 1, 1, W, H, pads, rects);
+    if (plane) planes.push(plane);
+  }
+
+  // The date HUD reads the record nearest the middle of the visible area.
+  const centre = hitTest(rects, W * 0.5, Math.min(H * 0.42, H - 120));
+  const dateIndex = centre
+    ? centre.index
+    : (rects.length ? rects[Math.floor(rects.length / 2)].index : 0);
+
+  // The selection ring, for 850 ms after a tap.
+  let ring: Ring | null = null;
+  let ringAlive = false;
+  if (state.selection.index !== null && now - state.selection.time < 850) {
+    const life = (now - state.selection.time) / 850;
+    const p = geometry(state.selection.index, z, W, pads);
+    ring = {
+      index: state.selection.index,
+      x: p.x + panX + 1,
+      y: p.y - scroll + 1,
+      w: p.w - 2,
+      h: p.h - 2,
+      color: "rgba(255,255,255," + clamp(Math.sin((1 - life) * Math.PI) * 0.85, 0, 1) + ")",
+    };
+    ringAlive = true;
+  }
+
+  const level = Math.round(z);
+  return {
+    planes,
+    focal,
+    ring,
+    rects,
+    dateIndex,
+    z,
+    level,
+    columns: LEVELS[level],
+    morphing: planes.length > 1,
+    ringAlive,
+  };
+}
