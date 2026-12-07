@@ -1,0 +1,124 @@
+// The app surface: header, the gesture viewport and the chrome over it.
+
+import { platform, safeAreaInsets, Text, View } from "nsh";
+import { DateHud } from "./DateHud";
+import { GestureHint } from "./GestureHint";
+import { Header } from "./Header";
+import { HomeIndicator } from "./HomeIndicator";
+import { Loading } from "./Loading";
+import { Shade } from "./Shade";
+import { ZoomDock } from "./ZoomDock";
+import { Grid } from "../grid/Grid";
+import { announceSignal, engine, langSignal } from "../grid/engine";
+import { strings } from "../i18n";
+
+const PAPER = "#f8f7f4";
+
+/** The prototype's media query: each bottom offset lifted by the safe area. */
+function bottomOffset(base: number, inset: number, extra: number): number {
+  return Math.max(base, inset + extra);
+}
+
+/** The gesture surface: the mosaic, the date pill and the loading overlay. */
+function Viewport() {
+  return (
+    <View
+      ref={engine.attachMeasure}
+      style={{ flex: 1, position: "relative", overflow: "hidden", backgroundColor: PAPER }}
+      onLayout={(e) => {
+        engine.setViewport(e.bounds.size.width, e.bounds.size.height);
+        engine.measureNow();
+      }}
+      onStartShouldSetResponder={() => true}
+      onMoveShouldSetResponder={() => true}
+      onResponderGrant={() => true}
+      onResponderTerminationRequest={() => false}
+      onTouchStart={engine.touchStart}
+      onTouchMove={engine.touchMove}
+      onTouchEnd={engine.touchEnd}
+      onTouchCancel={engine.touchCancel}
+      onWheel={engine.onWheel}
+      onPinch={engine.onPinch}
+      role="image"
+      accessibilityLabel={strings(langSignal()).viewport}
+    >
+      <Grid />
+      <DateHud />
+      <Loading />
+    </View>
+  );
+}
+
+/** Announces the density as it changes. */
+function LiveRegion() {
+  return (
+    <View
+      accessibilityLiveRegion="polite"
+      style={{ position: "absolute", left: -1000, top: 0, width: 1, height: 1, overflow: "hidden" }}
+    >
+      <Text>{announceSignal()}</Text>
+    </View>
+  );
+}
+
+/** The whole app inside its surface. */
+export function Surface() {
+  engine.start();
+  const insets = safeAreaInsets();
+  return (
+    <View style={{ flex: 1, backgroundColor: PAPER }}>
+      <View style={{ flex: 1, backgroundColor: PAPER, paddingTop: insets().top }}>
+        <Header />
+        <View style={{ flex: 1, position: "relative" }}>
+          <Viewport />
+          <Shade />
+          <GestureHint bottom={bottomOffset(98, insets().bottom, 81)} />
+          <ZoomDock bottom={bottomOffset(34, insets().bottom, 17)} />
+          <HomeIndicator bottom={bottomOffset(11, insets().bottom, 0)} />
+          <LiveRegion />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+/** The phone-shaped surface on a desktop, the whole screen on a phone. */
+export function Frame(props: { children?: import("nsh").JSX.Element }) {
+  if (!platform.desktop) return <View style={{ flex: 1, backgroundColor: PAPER }}>{props.children}</View>;
+  return (
+    <View
+      style={{
+        flex: 1,
+        backgroundColor: "#eeedea",
+        alignItems: "center",
+        justifyContent: "center",
+        paddingTop: 22,
+        paddingBottom: 14,
+        paddingLeft: 16,
+        paddingRight: 16,
+        gap: 13,
+      }}
+    >
+      <View
+        style={{
+          width: "100%",
+          maxWidth: 440,
+          flex: 1,
+          maxHeight: 908,
+          borderRadius: 26,
+          overflow: "hidden",
+          backgroundColor: PAPER,
+          boxShadow: "0 16px 55px rgba(38,39,36,0.06), 0 1px 0 rgba(255,255,255,0.7)",
+        }}
+      >
+        {props.children}
+      </View>
+      <Text
+        style={{ fontSize: 11, color: "#858580", letterSpacing: 0.08, lineHeight: 20, textAlign: "center" }}
+      >
+        {strings(langSignal()).help}
+      </Text>
+    </View>
+  );
+}
+
