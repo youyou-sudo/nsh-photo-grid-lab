@@ -1,0 +1,282 @@
+// Tests for the grid engine: the spec's layout math and the app smoke test.
+
+import { expect, open, test } from "nsh/test";
+import { computeFrame, type Frame, type Tile } from "./frame";
+import { createState, type GridState } from "./state";
+import { layout, maxScroll, geometry, restsAtTop } from "./layout";
+import { LEVELS, gapFor } from "./constants";
+import { loadPhotos, photos, prefix, formatDate, assets } from "./photos";
+
+function ready(W: number, H: number, z: number): GridState {
+  const s = createState();
+  s.W = W;
+  s.H = H;
+  s.z = z;
+  s.ready = true;
+  return s;
+}
+
+test("level 1 is a tightly packed three-column mosaic", async () => {
+  await loadPhotos();
+  const W = 440;
+  const H = 700;
+  const s = ready(W, H, 1);
+  s.scroll = layout(216, 1, W, s.pads).y;
+  const frame = computeFrame(s, 0);
+
+  const pitch = (W + gapFor(3)) / 3;
+  const size = pitch - gapFor(3);
+
+  expect(frame.planes.length).toBe(1);
+  const plane = frame.planes[0];
+  expect(plane.level).toBe(1);
+  expect(plane.sx).toBe(1);
+  expect(plane.sy).toBe(1);
+  expect(frame.columns).toBe(3);
+  expect(frame.focal).toBe(null);
+
+  // Spec 4.1: the container carries the scaled window origin, each tile its local
+  // offset, so screen x = (wx0*sx + tx) + (x - wx0)*sx = tx + x*sx.
+  for (let i = 0; i < plane.tiles.length; i++) {
+    const tile = plane.tiles[i];
+    const rect = frame.rects[i];
+    expect(Math.abs(plane.left + tile.left * plane.sx - rect.x)).toBeLessThan(1e-6);
+    expect(Math.abs(plane.top + tile.top * plane.sy - rect.y)).toBeLessThan(1e-6);
+    // Square tiles on the pitch grid (spec 4.3).
+    expect(Math.abs(rect.w - size)).toBeLessThan(1e-6);
+    expect(Math.abs(rect.h - size)).toBeLessThan(1e-6);
+    expect(Math.abs(tile.width - size)).toBeLessThan(1e-6);
+    expect(Math.abs(rect.x / pitch - Math.round(rect.x / pitch))).toBeLessThan(1e-6);
+    expect(Math.abs(rect.y / pitch - Math.round(rect.y / pitch))).toBeLessThan(1e-6);
+  }
+
+  // All three columns carry a fully visible tile.
+  const xs = new Set(
+    frame.rects.filter((r) => r.x >= 0 && r.x + r.w <= W + 0.001).map((r) => Math.round(r.x)),
+  );
+  expect(xs.has(0)).toBe(true);
+  expect(xs.has(Math.round(pitch))).toBe(true);
+  expect(xs.has(Math.round(pitch * 2))).toBe(true);
+});
+
+test("level 0 is one full-width column of the original ratios", async () => {
+  await loadPhotos();
+  const W = 440;
+  const s = ready(W, 700, 0);
+  const frame = computeFrame(s, 0);
+  expect(frame.columns).toBe(1);
+  const plane = frame.planes[0];
+  expect(plane.tiles.length).toBeGreaterThan(0);
+  for (const tile of plane.tiles) {
+    expect(tile.width).toBe(W);
+    expect(Math.abs(tile.height - W * photos[tile.index].ratio)).toBeLessThan(1e-6);
+  }
+});
+
+test("the anchored crossfade pins both mosaics to the same photograph", async () => {
+  await loadPhotos();
+  const W = 440;
+  const H = 700;
+  const s = ready(W, H, 1.5);
+  const point = { x: W * 0.5, y: H * 0.44 };
+  s.anchor = { index: 40, u: 0.5, v: 0.5, point };
+  const p = geometry(40, 1.5, W, s.pads);
+  s.scroll = p.y + 0.5 * p.h - point.y;
+  const frame = computeFrame(s, 0);
+
+  expect(frame.planes.length).toBe(2);
+  const focal = frame.focal!;
+  expect(focal.index).toBe(40);
+  expect(Math.abs(focal.x - (p.x + s.panX))).toBeLessThan(1e-6);
+  expect(Math.abs(focal.y - (p.y - s.scroll))).toBeLessThan(1e-6);
+
+  // Spec 4.4: the anchored record's own layout box scales onto the focal rect,
+  // and each plane's container origin is its scaled window origin.
+  let rectOffset = 0;
+  for (const plane of frame.planes) {
+    const box = layout(40, plane.level, W, s.pads);
+    expect(Math.abs(box.w * plane.sx - focal.w)).toBeLessThan(1e-6);
+    expect(Math.abs(box.h * plane.sy - focal.h)).toBeLessThan(1e-6);
+
+    const mx = (W * 0.1) / plane.sx;
+    const my = (H * 0.2) / plane.sy;
+    const tx = focal.x - box.x * plane.sx;
+    const ty = focal.y - box.y * plane.sy;
+    const wx0 = (0 - tx) / plane.sx - mx;
+    const wy0 = (0 - ty) / plane.sy - my;
+    expect(Math.abs(plane.left - (wx0 * plane.sx + tx))).toBeLessThan(1e-6);
+    expect(Math.abs(plane.top - (wy0 * plane.sy + ty))).toBeLessThan(1e-6);
+
+    // The tile for the anchor lands exactly on the focal rect.
+    const wanted = plane.tiles.find(
+      (t) => t.index === 40 && Math.abs(t.left - (box.x - wx0)) < 1e-6,
+    );
+    expect(wanted).not.toBe(undefined);
+    expect(Math.abs(plane.left + wanted!.left * plane.sx - focal.x)).toBeLessThan(1e-6);
+    expect(Math.abs(plane.top + wanted!.top * plane.sy - focal.y)).toBeLessThan(1e-6);
+    expect(Math.abs(wanted!.width * plane.sx - focal.w)).toBeLessThan(1e-6);
+
+    // Every drawn tile obeys screen = plane origin + local * scale.
+    for (let i = 0; i < plane.tiles.length; i++) {
+      const t = plane.tiles[i];
+      const r = frame.rects[rectOffset + i];
+      expect(Math.abs(plane.left + t.left * plane.sx - r.x)).toBeLessThan(1e-6);
+      expect(Math.abs(plane.top + t.top * plane.sy - r.y)).toBeLessThan(1e-6);
+    }
+    rectOffset += plane.tiles.length;
+  }
+
+  const crossfade = 0.5 * 0.5 * (3 - 2 * 0.5);
+  const planeA = frame.planes.find((pl) => pl.level === 1)!;
+  const planeB = frame.planes.find((pl) => pl.level === 2)!;
+  expect(Math.abs(planeA.opacity - (1 - crossfade))).toBeLessThan(1e-6);
+  expect(planeB.opacity).toBe(1);
+});
+
+test("the HUD dates records from 2026-10-08 backwards", async () => {
+  await loadPhotos();
+  expect(formatDate(0, "zh")).toBe("2026年10月8日");
+  expect(formatDate(0, "en")).toBe("Oct 8, 2026");
+  expect(formatDate(18, "zh")).toBe("2026年10月7日");
+  expect(formatDate(216, "zh")).toBe("2026年9月26日");
+  // The initial scroll targets record 216, which is what the HUD reads first.
+  const s = ready(440, 700, 1);
+  s.scroll = layout(216, 1, 440, s.pads).y;
+  const frame = computeFrame(s, 0);
+  expect(formatDate(frame.dateIndex, "zh")).toBe("2026年9月26日");
+});
+
+test("maxScroll matches the level's packed height", async () => {
+  await loadPhotos();
+  const W = 440;
+  const H = 700;
+  const s = ready(W, H, 1);
+  const pitch = (W + gapFor(3)) / 3;
+  const expected = Math.ceil(864 / 3) * pitch - gapFor(3) - H;
+  expect(Math.abs(maxScroll(W, H, 1, s.pads) - expected)).toBeLessThan(1e-6);
+  expect(prefix.length).toBe(865);
+  expect(photos.length).toBe(864);
+});
+
+test("tiles keep a stable identity while the visible window slides", async () => {
+  await loadPhotos();
+  const W = 440;
+  const H = 700;
+  // Halfway between two levels, so both mosaics are up and the crossfade runs.
+  // Two frames slide the window a little without touching the zoom, which is what
+  // a pinch does on every frame: the tile array's contents shift under it.
+  const build = (shift: number): Frame => {
+    const s = ready(W, H, 1.5);
+    const point = { x: W * 0.5, y: H * 0.44 };
+    s.anchor = { index: 40, u: 0.5, v: 0.5, point };
+    const p = geometry(40, 1.5, W, s.pads);
+    s.scroll = p.y + 0.5 * p.h - point.y + shift;
+    return computeFrame(s, 0);
+  };
+  const first = build(0);
+  const second = build(24);
+
+  expect(first.planes.length).toBe(2);
+  expect(second.planes.length).toBe(2);
+
+  // The key names the cell alone: the level, then the record of a single column
+  // or the row and column of a grid. No per-frame geometry can appear in it.
+  const keyShape = /^L[0-4]:(i\d+|r-?\d+:c-?\d+)$/;
+  let shared = 0;
+  for (const plane of first.planes) {
+    const twin = second.planes.find((pl) => pl.level === plane.level);
+    expect(twin).not.toBe(undefined);
+
+    const keys = new Set<string>();
+    for (const tile of plane.tiles) {
+      expect(typeof tile.key).toBe("string");
+      expect(tile.key.length).toBeGreaterThan(0);
+      expect(keyShape.test(tile.key)).toBe(true);
+      // Unique inside the plane: two cells sharing a record still differ by cell.
+      expect(keys.has(tile.key)).toBe(false);
+      keys.add(tile.key);
+      // Every tile resolves to a real photograph, so no Image is left without src.
+      const photo = photos[tile.index];
+      expect(photo).not.toBe(undefined);
+      expect(assets[photo.source]).not.toBe(undefined);
+    }
+
+    // A cell shown by both frames keeps one identity, so its view is reused and
+    // its Image is not reloaded: only the geometry moved.
+    const before = new Map<string, Tile>(plane.tiles.map((t) => [t.key, t] as const));
+    for (const tile of twin!.tiles) {
+      const old = before.get(tile.key);
+      if (!old) continue;
+      shared++;
+      expect(old.key).toBe(tile.key);
+      expect(old.index).toBe(tile.index);
+      const moved = Math.abs(old.left - tile.left) > 1e-9
+        || Math.abs(old.top - tile.top) > 1e-9;
+      expect(moved).toBe(true);
+    }
+  }
+  expect(shared).toBeGreaterThan(0);
+});
+
+test("anchor stays pinned near integer zoom boundaries without jumping", async () => {
+  await loadPhotos();
+  const W = 440;
+  const H = 700;
+  const point = { x: W * 0.5, y: H * 0.44 };
+  const anchorIndex = 216;
+  const v = 0.5;
+
+  // Sweep values in the easing tail approaching level 0 (from above) and level 1 (from below).
+  const samples = [0.005, 0.0015, 0.0009, 0.0005, 0.00005, 0, 0.995, 0.9985, 0.9992, 0.99995, 1];
+  for (const z of samples) {
+    const s = ready(W, H, z);
+    s.anchor = { index: anchorIndex, u: 0.5, v, point };
+    const p = geometry(anchorIndex, z, W, s.pads);
+    s.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s.pads), p.y + v * p.h - point.y));
+    const frame = computeFrame(s, 0);
+
+    // The anchor's visual center Y (top + v * height) must remain at point.y across the boundary.
+    const drawn = frame.focal
+      ?? frame.rects.find((r) => r.index === anchorIndex && r.x >= -1 && r.x < W - 1);
+    expect(drawn).not.toBe(undefined);
+    const anchorScreenY = drawn!.y + v * drawn!.h;
+    expect(Math.abs(anchorScreenY - point.y)).toBeLessThan(0.01);
+  }
+});
+
+test("a pad leaves the top row ragged until the grid rests at the top", async () => {
+  await loadPhotos();
+  const W = 440;
+  const H = 700;
+  const s = ready(W, H, 3);
+  s.pads[3] = 3;
+  s.scroll = 0;
+
+  // The pad starts the first record three columns in, so those cells draw nothing.
+  // The plane also keeps tiles just off the edges, so look at the row's rects
+  // inside the viewport: that is what the eye sees as the first row.
+  const visibleTopRow = (f: Frame) => f.rects.filter((r) => r.y === 0 && r.x >= 0 && r.x + r.w <= W + 0.001);
+  const pitch = (W + gapFor(LEVELS[3])) / LEVELS[3];
+  const ragged = computeFrame(s, 0);
+  const topRow = visibleTopRow(ragged);
+  expect(topRow.length).toBe(LEVELS[3] - 3);
+  expect(topRow[0].index).toBe(0);
+  expect(Math.abs(topRow[0].x - 3 * pitch)).toBeLessThan(1e-6);
+
+  // Every way of reaching the top asks the same question, and only at rest.
+  expect(restsAtTop(3, 0, false)).toBe(true);
+  expect(restsAtTop(3, 0.4, false)).toBe(true);
+  expect(restsAtTop(3, 1, false)).toBe(false);
+  expect(restsAtTop(3, 0, true)).toBe(false);
+  expect(restsAtTop(2.5, 0, false)).toBe(false);
+  expect(restsAtTop(0, 0, false)).toBe(true);
+  expect(restsAtTop(4, 0, false)).toBe(true);
+
+  // With the pad dropped the first row is full again, record 0 in column 0.
+  s.pads[3] = 0;
+  const full = computeFrame(s, 0);
+  const firstRow = visibleTopRow(full);
+  expect(firstRow.length).toBe(LEVELS[3]);
+  expect(firstRow[0].index).toBe(0);
+  expect(Math.abs(firstRow[0].x)).toBeLessThan(1e-6);
+});
