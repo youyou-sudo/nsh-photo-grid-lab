@@ -1,7 +1,7 @@
 // computeFrame(state): the immutable frame the views render. Pure: reads the state, writes nothing.
 
 import { COUNT, LEVELS, clamp, gapFor, mod } from "./constants";
-import { Z_EPS, geometry, layout, lowerBound, one, planeScale } from "./layout";
+import { Z_EPS, geometry, layout, lowerBound, one, pitchFor, planeScale } from "./layout";
 import type { GridState, Rect } from "./state";
 
 /** One tile, in its plane's own coordinates. */
@@ -316,7 +316,34 @@ export function computeFrame(state: GridState, now: number): Frame {
     // fades 0 <-> 1, halving offscreen compositing and blending bandwidth.
     const f = layout(anchor.index, b, W, pads);
     const { sx: sxB, sy: syB } = planeScale(b, a, b, t, W, p, f);
-    const rawTxB = fx - f.x * sxB;
+    const g = layout(anchor.index, a, W, pads);
+    const { sx: sxA, sy: syA } = planeScale(a, a, b, t, W, p, g);
+
+    // When pads are 0 (no leading blank cells), zoom horizontally around the pinch X
+    // center while snapping the inter-plane offset (txA - txB) to an exact integer
+    // multiple of the scaled column stride so vertical grid lines stay 0-px aligned
+    // even for off-center pinches.
+    const usePadAlign = pads[a] !== 0 || pads[b] !== 0;
+    const pivotX = clamp(anchor.pivotX ?? anchor.point.x, 0, W);
+    let rawTxB: number;
+    let rawTxA: number;
+    if (usePadAlign) {
+      rawTxB = fx - f.x * sxB;
+      rawTxA = fx - g.x * sxA;
+    } else if (a >= 1) {
+      const dc = LEVELS[b] - LEVELS[a];
+      const K = clamp(Math.round((pivotX / W) * dc), 0, dc);
+      const r = K / dc;
+      const stride = pitchFor(b, W) * sxB;
+      const loB = Math.max(W * (1 - sxB), -K * stride);
+      const hiB = Math.min(0, W * (1 - sxA) - K * stride);
+      rawTxB = loB <= hiB ? clamp(r * W * (1 - sxB), loB, hiB) : r * W * (1 - sxB);
+      rawTxA = rawTxB + K * stride;
+    } else {
+      rawTxB = pivotX * (1 - sxB);
+      rawTxA = pivotX * (1 - sxA);
+    }
+
     const rawTyB = fy - f.y * syB;
     const txB = clampPlaneX(rawTxB, W, sxB);
     const tyB = clampPlaneY(rawTyB, H, b, W, pads, syB);
@@ -325,16 +352,18 @@ export function computeFrame(state: GridState, now: number): Frame {
     if (planeB) planes.push(planeB);
 
     let clampedA = false;
+    let txA = 0;
+    let hasPlaneA = false;
     if (alphaA >= 0.001) {
-      const g = layout(anchor.index, a, W, pads);
-      const { sx: sxA, sy: syA } = planeScale(a, a, b, t, W, p, g);
-      const rawTxA = fx - g.x * sxA;
       const rawTyA = fy - g.y * syA;
-      const txA = clampPlaneX(rawTxA, W, sxA);
+      txA = clampPlaneX(rawTxA, W, sxA);
       const tyA = clampPlaneY(rawTyA, H, a, W, pads, syA);
       clampedA = Math.abs(txA - rawTxA) > 0.5 || Math.abs(tyA - rawTyA) > 0.5;
       const planeA = makePlane(a, txA, tyA, sxA, syA, alphaA, promoteLayers, W, H, pads, rects, keep, MORPH_TILES_PER_FRAME);
-      if (planeA) planes.push(planeA);
+      if (planeA) {
+        planes.push(planeA);
+        hasPlaneA = true;
+      }
     }
 
     // Pre-mount the next denser level only once the zoom is past the midpoint, using
@@ -343,7 +372,7 @@ export function computeFrame(state: GridState, now: number): Frame {
       const mark = rects.length;
       const h = layout(anchor.index, b + 1, W, pads);
       const { sx: sxW, sy: syW } = planeScale(b + 1, a, b, t, W, p, h);
-      const txW = clampPlaneX(fx - h.x * sxW, W, sxW);
+      const txW = clampPlaneX(usePadAlign ? fx - h.x * sxW : pivotX * (1 - sxW), W, sxW);
       const tyW = clampPlaneY(fy - h.y * syW, H, b + 1, W, pads, syW);
       const warm = makePlane(
         b + 1, txW, tyW, sxW, syW, 0, promoteLayers, W, H, pads, rects, keep, WARM_TILES_PER_FRAME,
@@ -353,10 +382,12 @@ export function computeFrame(state: GridState, now: number): Frame {
     }
 
     // Only draw the opaque focal overlay when both visible planes agree on the anchor's
-    // screen rect; if an edge clamp shifted either plane, drawing focal would ghost.
-    if (!clampedA && !clampedB) {
-      focal = { index: anchor.index, x: fx, y: fy, w: p.w, h: p.h };
-      rects.push({ index: anchor.index, x: fx, y: fy, w: p.w, h: p.h });
+    // screen rect; otherwise drawing focal would ghost over the crossfade.
+    const anchorScreenXB = txB + f.x * sxB;
+    const anchorMatchX = !hasPlaneA || Math.abs(anchorScreenXB - (txA + g.x * sxA)) <= 0.5;
+    if (!clampedA && !clampedB && anchorMatchX) {
+      focal = { index: anchor.index, x: anchorScreenXB, y: fy, w: p.w, h: p.h };
+      rects.push({ index: anchor.index, x: anchorScreenXB, y: fy, w: p.w, h: p.h });
     }
   } else {
     const level = Math.round(z);

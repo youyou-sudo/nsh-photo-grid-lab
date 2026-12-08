@@ -10,22 +10,34 @@
 // guard that returned null, and its numbers in a local: nothing about it was tracked,
 // so it was never woken again and never drew at all.
 
-import { Text, View } from "nsh";
+import { Text, View, type TransformStep } from "nsh";
 import { perfSignal, readySignal } from "../grid/engine";
 
 const LABEL = "#b9bcc4";
 const VALUE = "#ffffff";
+const LAYER_PROMOTE: TransformStep[] = [{ perspective: 1000 }, { translateX: 0 }];
 
 function row(label: string, value: string) {
   return (
-    <View style={{ flexDirection: "row", gap: 6 }}>
-      <Text style={{ fontSize: 11, color: LABEL, width: 44 }}>{label}</Text>
-      <Text style={{ fontSize: 11, color: VALUE, width: 68 }}>{value}</Text>
+    <View style={{ flexDirection: "row", gap: 6, height: 14, alignItems: "center" }}>
+      <Text style={{ fontSize: 11, lineHeight: 14, color: LABEL, width: 44, height: 14 }}>{label}</Text>
+      <Text
+        style={{
+          fontSize: 11,
+          lineHeight: 14,
+          color: VALUE,
+          width: 68,
+          height: 14,
+          fontVariant: ["tabular-nums"],
+        }}
+      >
+        {value}
+      </Text>
     </View>
   );
 }
 
-/** The engine's own numbers, over the grid. */
+/** The engine's own numbers, isolated in a fixed-size hardware layer over the grid. */
 export function FpsProbe() {
   return (
     <View
@@ -33,6 +45,9 @@ export function FpsProbe() {
         position: "absolute",
         left: 8,
         top: 8,
+        width: 134,
+        height: 84,
+        overflow: "hidden",
         // Above the grid, the date pill, the shade and the loading overlay alike.
         zIndex: 9999,
         paddingTop: 5,
@@ -44,6 +59,8 @@ export function FpsProbe() {
         pointerEvents: "none",
         gap: 1,
         opacity: readySignal() ? 1 : 0,
+        transform: LAYER_PROMOTE,
+        backfaceVisibility: "hidden",
       }}
     >
       {row("fps", perfSignal().fps.toFixed(0))}

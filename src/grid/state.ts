@@ -11,6 +11,8 @@ export interface Anchor {
   u: number;
   v: number;
   point: Point;
+  /** Initial horizontal pinch center (dp), frozen for the zoom so column offset K never jumps. */
+  pivotX?: number;
 }
 
 export interface ZoomSession {

@@ -2,9 +2,9 @@
 
 import { batch, createAnimatedValue, reduceMotion, signal } from "nsh";
 import type { GestureResponderEvent, KeyEvent, PinchEvent, ViewRef, WheelEvent } from "nsh";
-import { COUNT, LEVELS, clamp, gapFor, mix, mod } from "./constants";
+import { COUNT, LEVELS, clamp, mix } from "./constants";
 import { computeFrame, hitTest, tilesHeldBack, type Frame } from "./frame";
-import { Z_EPS, geometry, layout, maxScroll, planeScale, restsAtTop } from "./layout";
+import { Z_EPS, geometry, layout, maxScroll, planeScale } from "./layout";
 import { formatDate, loadPhotos, photos } from "./photos";
 import { createState, type GridState, type Point, type Rect } from "./state";
 import { strings, type Lang } from "../i18n";
@@ -172,12 +172,6 @@ function ease(x: number): number {
 }
 
 function publish(now: number): void {
-  // A pad starts the level's first record a few columns in, which leaves the top
-  // row ragged. Every way of reaching the top (a drag, a fling, the keys, a zoom
-  // that ends there) comes through here, so this is the one place that drops it.
-  if (restsAtTop(state.z, state.scroll, state.zoomSession !== null || state.animation !== null)) {
-    state.pads[Math.round(state.z)] = 0;
-  }
   const frame = computeFrame(state, now);
   state.rects = frame.rects;
   let tiles = 0;
@@ -366,12 +360,13 @@ function stopAnimation(normalize = false): void {
 
 function makeAnchor(point: Point) {
   const hit = hitTest(state.rects, point.x, point.y);
-  if (!hit) return { index: 0, u: 0.5, v: 0.5, point };
+  if (!hit) return { index: 0, u: 0.5, v: 0.5, point, pivotX: point.x };
   return {
     index: hit.index,
     u: clamp((point.x - hit.x) / hit.w, 0, 1),
     v: clamp((point.y - hit.y) / hit.h, 0, 1),
     point,
+    pivotX: point.x,
   };
 }
 
@@ -382,24 +377,10 @@ function markInteracted(): void {
 function beginZoom(point: Point, kind: string): void {
   stopAnimation();
   clearTimeout(state.wheelTimer);
-  const anchor = makeAnchor(point);
-  const active = new Set([Math.floor(state.z), Math.ceil(state.z)]);
-  for (let level = 0; level < 5; level++) {
-    if (active.has(level)) continue;
-    const c = LEVELS[level];
-    if (c === 1) { state.pads[level] = 0; continue; }
-    const pitch = (state.W + gapFor(c)) / c;
-    // Near the top of the list, keep row 0 full and flush with the top-left corner
-    // instead of introducing a pad that leaves empty leading cells in row 0.
-    if (Math.floor(anchor.index / c) * pitch <= point.y + pitch) {
-      state.pads[level] = 0;
-      continue;
-    }
-    const size = pitch - gapFor(c);
-    const col = clamp(Math.round((point.x - anchor.u * size) / pitch), 0, c - 1);
-    state.pads[level] = mod(col - mod(anchor.index, c), c);
-  }
-  state.anchor = anchor;
+  // Keep pads permanently 0 so row 0 is always full from column 0 and scrolling
+  // back to the top never triggers a reflow; scroll still pins the anchor to the
+  // finger's row vertically.
+  state.anchor = makeAnchor(point);
   state.zoomSession = { start: state.z, kind };
   state.fling = null;
   markInteracted();
@@ -425,7 +406,15 @@ function clampPanX(rawPanX: number, anchorIndex: number, z: number, W: number, p
 
   const lo = Math.max(loA, loB);
   const hi = Math.min(hiA, hiB);
-  return lo <= hi ? clamp(rawPanX, lo, hi) : clamp(rawPanX, loB, hiB);
+  if (lo <= hi) return clamp(rawPanX, lo, hi);
+  // When planeA and planeB's valid horizontal ranges are disjoint (or touch within
+  // floating-point noise), blend continuously between their facing endpoints so panX
+  // never teleports across the lo === hi boundary or at integer zoom crossings.
+  const pointOnA = loA > hiB ? loA : hiA;
+  const pointOnB = loA > hiB ? hiB : loB;
+  const u = clamp((t - 0.06) / 0.88, 0, 1);
+  const crossfade = u * u * (3 - 2 * u);
+  return mix(pointOnA, pointOnB, crossfade);
 }
 
 function applyZoom(value: number, point?: Point): void {
@@ -434,7 +423,7 @@ function applyZoom(value: number, point?: Point): void {
   if (state.anchor && at) {
     state.anchor.point = at;
     const p = geometry(state.anchor.index, state.z, state.W, state.pads);
-    state.panX = clampPanX(at.x - p.x - state.anchor.u * p.w, state.anchor.index, state.z, state.W, state.pads);
+    state.panX = 0;
     state.scroll = clamp(p.y + state.anchor.v * p.h - at.y, 0, maxScrollNow());
   }
   requestFrame();

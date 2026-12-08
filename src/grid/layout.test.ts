@@ -515,4 +515,23 @@ test("9 <-> 13 crossfade keeps grid lines pitch-aligned across the entire viewpo
   const stride9 = pitchFor(3, W) * plane9.sx;
   const stride13 = pitchFor(4, W) * plane13.sx;
   expect(Math.abs(stride9 - stride13)).toBeLessThan(1e-6);
+
+  // Even for off-center pinches, vertical grid lines stay exact integer strides apart.
+  for (const frac of [0.25, 0.37, 0.5, 0.68]) {
+    for (const z of [1.5, 2.5, 3.5]) {
+      const s2 = ready(W, H, z);
+      const pt = { x: W * frac, y: H * 0.44 };
+      s2.anchor = { index: 200, u: 0.5, v: 0.5, point: pt, pivotX: pt.x };
+      const p2 = geometry(200, z, W, s2.pads);
+      s2.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s2.pads), p2.y + 0.5 * p2.h - pt.y));
+      const f2 = computeFrame(s2, 0);
+      const visible = f2.planes.filter((pl) => pl.opacity > 0);
+      expect(visible.length).toBe(2);
+      const txB = visible[0].left + visible[0].offsetX;
+      const txA = visible[1].left + visible[1].offsetX;
+      const stride = pitchFor(visible[0].level, W) * visible[0].sx;
+      const colsApart = (txA - txB) / stride;
+      expect(Math.abs(colsApart - Math.round(colsApart))).toBeLessThan(1e-5);
+    }
+  }
 });

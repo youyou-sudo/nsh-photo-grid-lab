@@ -43,7 +43,6 @@ function Viewport() {
       accessibilityLabel={strings(langSignal()).viewport}
     >
       <Grid />
-      <DateHud />
       <Loading />
     </View>
   );
@@ -75,7 +74,19 @@ export function Surface() {
           <GestureHint bottom={bottomOffset(98, insets().bottom, 81)} />
           <ZoomDock bottom={bottomOffset(34, insets().bottom, 17)} />
           <HomeIndicator bottom={bottomOffset(11, insets().bottom, 0)} />
-          <FpsProbe />
+          <View
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              right: 0,
+              bottom: 0,
+              pointerEvents: "box-none",
+            }}
+          >
+            <DateHud />
+            <FpsProbe />
+          </View>
           <LiveRegion />
         </View>
       </View>
