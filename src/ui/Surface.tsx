@@ -2,7 +2,6 @@
 
 import { platform, safeAreaInsets, Text, View } from "nsh";
 import { DateHud } from "./DateHud";
-import { FpsProbe } from "./FpsProbe";
 import { GestureHint } from "./GestureHint";
 import { Header } from "./Header";
 import { HomeIndicator } from "./HomeIndicator";
@@ -85,7 +84,6 @@ export function Surface() {
             }}
           >
             <DateHud />
-            <FpsProbe />
           </View>
           <LiveRegion />
         </View>

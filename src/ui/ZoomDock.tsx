@@ -6,6 +6,12 @@ import { engine, hudSignal, langSignal, zoomFillScale, zoomValueSignal } from ".
 import { strings } from "../i18n";
 
 const ICON = "#33363c";
+/** Exact inner width of the slider slot: 246 - 2*6 (padding) - 2*40 (buttons) - 2*8 (gap). */
+const TRACK_WIDTH = 138;
+const THUMB_SIZE = 24;
+const THUMB_TRAVEL = TRACK_WIDTH - THUMB_SIZE;
+/** Pure compositor translateX for the visual thumb, derived natively from zoomFillScale. */
+const zoomThumbX = zoomFillScale.mul(THUMB_TRAVEL);
 
 function StepButton(props: { cross: boolean; disabled: boolean; label: string; onPress: () => void }) {
   return (
@@ -78,7 +84,7 @@ export function ZoomDock(props: { bottom: number }) {
           onPress={() => engine.step(1)}
           label={strings(langSignal()).zoomOut}
         />
-        <View style={{ flex: 1, height: 40, justifyContent: "center" }}>
+        <View style={{ width: TRACK_WIDTH, height: 40, justifyContent: "center" }}>
           <View
             style={{
               position: "absolute",
@@ -93,7 +99,7 @@ export function ZoomDock(props: { bottom: number }) {
           >
             <View
               style={{
-                width: "100%",
+                width: TRACK_WIDTH,
                 height: 3,
                 borderRadius: 4,
                 backgroundColor: "#646c77",
@@ -121,6 +127,24 @@ export function ZoomDock(props: { bottom: number }) {
             <View style={{ width: 1, height: 5, borderRadius: 2, backgroundColor: "#878d96", opacity: 0.5 }} />
             <View style={{ width: 1, height: 5, borderRadius: 2, backgroundColor: "#878d96", opacity: 0.5 }} />
           </View>
+          {/* Visual thumb: pure RenderNode translateX (never mutates left/width during pinch). */}
+          <View
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 8,
+              width: THUMB_SIZE,
+              height: THUMB_SIZE,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: "#ffffff",
+              backgroundColor: "#ffffff",
+              boxShadow: "0 1px 5px rgba(17,17,17,0.267), 0 2px 7px rgba(51,51,51,0.067)",
+              pointerEvents: "none",
+              transform: [{ translateX: zoomThumbX }],
+            }}
+          />
+          {/* Native Slider kept solely for touch dragging and accessibility; its own thumb is hidden. */}
           <Slider
             value={zoomValueSignal()}
             min={0}
@@ -136,13 +160,9 @@ export function ZoomDock(props: { bottom: number }) {
             indicatorStyle={{ height: 3, backgroundColor: "transparent" }}
             rangeStyle={{ backgroundColor: "transparent" }}
             thumbStyle={{
-              width: 24,
-              height: 24,
-              borderRadius: 12,
-              borderWidth: 1,
-              borderColor: "#ffffff",
-              backgroundColor: "#ffffff",
-              boxShadow: "0 1px 5px rgba(17,17,17,0.267), 0 2px 7px rgba(51,51,51,0.067)",
+              width: THUMB_SIZE,
+              height: THUMB_SIZE,
+              opacity: 0,
             }}
           />
         </View>

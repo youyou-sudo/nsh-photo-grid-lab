@@ -19,6 +19,7 @@ export function Loading() {
         gap: 10,
         backgroundColor: "#f8f7f4",
         pointerEvents: "none",
+        display: readySignal() ? "none" : "flex",
         opacity: readySignal() ? 0 : 1,
         transitionProperty: "opacity",
         transitionDuration: 250,

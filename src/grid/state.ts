@@ -75,8 +75,6 @@ export interface GridState {
   wheelTimer: number;
   raf: number;
   lastFrame: number;
-  /** Milliseconds since the previous frame arrived, 0 on the first. */
-  lastGap: number;
   /** The viewport's top left corner in the surface, from `measure()`. */
   originX: number;
   originY: number;
@@ -86,6 +84,10 @@ export interface GridState {
   originKnown: boolean;
   /** The last tap, for the double tap. */
   lastTap: { x: number; y: number; time: number } | null;
+  /** Time-smoothed opacity of planeA during morphing (null when idle or in pure tests). */
+  fadeAlpha: number | null;
+  /** The lower level `a` that `fadeAlpha` currently tracks (-1 when inactive). */
+  fadeLevel: number;
 }
 
 export function createState(): GridState {
@@ -112,11 +114,12 @@ export function createState(): GridState {
     wheelTimer: 0,
     raf: 0,
     lastFrame: 0,
-    lastGap: 0,
     originX: 0,
     originY: 0,
     originPending: false,
     originKnown: false,
     lastTap: null,
+    fadeAlpha: null,
+    fadeLevel: -1,
   };
 }

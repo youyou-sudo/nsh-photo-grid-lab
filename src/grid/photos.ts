@@ -1,4 +1,5 @@
-// The 28 bundled photographs, the 864 generated records and their prefix sums.
+// The 28 bundled photographs (4 quality tiers), ready bitmask, fallback chain,
+// epoch-guarded center-first decode queue, and ref-counted hysteresis LRU cache.
 
 import { Image, type ImageAsset, type PixelSize } from "nsh";
 import { COUNT, clamp, mod } from "./constants";
@@ -32,36 +33,94 @@ import photo29 from "../../assets/photos/photo-29.jpg";
 import photo30 from "../../assets/photos/photo-30.jpg";
 import photo31 from "../../assets/photos/photo-31.jpg";
 
-import thumb00 from "../../assets/photos/thumbs/photo-00.jpg";
-import thumb02 from "../../assets/photos/thumbs/photo-02.jpg";
-import thumb03 from "../../assets/photos/thumbs/photo-03.jpg";
-import thumb04 from "../../assets/photos/thumbs/photo-04.jpg";
-import thumb05 from "../../assets/photos/thumbs/photo-05.jpg";
-import thumb06 from "../../assets/photos/thumbs/photo-06.jpg";
-import thumb07 from "../../assets/photos/thumbs/photo-07.jpg";
-import thumb08 from "../../assets/photos/thumbs/photo-08.jpg";
-import thumb09 from "../../assets/photos/thumbs/photo-09.jpg";
-import thumb11 from "../../assets/photos/thumbs/photo-11.jpg";
-import thumb12 from "../../assets/photos/thumbs/photo-12.jpg";
-import thumb13 from "../../assets/photos/thumbs/photo-13.jpg";
-import thumb15 from "../../assets/photos/thumbs/photo-15.jpg";
-import thumb16 from "../../assets/photos/thumbs/photo-16.jpg";
-import thumb17 from "../../assets/photos/thumbs/photo-17.jpg";
-import thumb18 from "../../assets/photos/thumbs/photo-18.jpg";
-import thumb19 from "../../assets/photos/thumbs/photo-19.jpg";
-import thumb20 from "../../assets/photos/thumbs/photo-20.jpg";
-import thumb21 from "../../assets/photos/thumbs/photo-21.jpg";
-import thumb22 from "../../assets/photos/thumbs/photo-22.jpg";
-import thumb23 from "../../assets/photos/thumbs/photo-23.jpg";
-import thumb24 from "../../assets/photos/thumbs/photo-24.jpg";
-import thumb25 from "../../assets/photos/thumbs/photo-25.jpg";
-import thumb26 from "../../assets/photos/thumbs/photo-26.jpg";
-import thumb27 from "../../assets/photos/thumbs/photo-27.jpg";
-import thumb29 from "../../assets/photos/thumbs/photo-29.jpg";
-import thumb30 from "../../assets/photos/thumbs/photo-30.jpg";
-import thumb31 from "../../assets/photos/thumbs/photo-31.jpg";
+import m00 from "../../assets/photos/thumbs/m/photo-00.webp";
+import m02 from "../../assets/photos/thumbs/m/photo-02.webp";
+import m03 from "../../assets/photos/thumbs/m/photo-03.webp";
+import m04 from "../../assets/photos/thumbs/m/photo-04.webp";
+import m05 from "../../assets/photos/thumbs/m/photo-05.webp";
+import m06 from "../../assets/photos/thumbs/m/photo-06.webp";
+import m07 from "../../assets/photos/thumbs/m/photo-07.webp";
+import m08 from "../../assets/photos/thumbs/m/photo-08.webp";
+import m09 from "../../assets/photos/thumbs/m/photo-09.webp";
+import m11 from "../../assets/photos/thumbs/m/photo-11.webp";
+import m12 from "../../assets/photos/thumbs/m/photo-12.webp";
+import m13 from "../../assets/photos/thumbs/m/photo-13.webp";
+import m15 from "../../assets/photos/thumbs/m/photo-15.webp";
+import m16 from "../../assets/photos/thumbs/m/photo-16.webp";
+import m17 from "../../assets/photos/thumbs/m/photo-17.webp";
+import m18 from "../../assets/photos/thumbs/m/photo-18.webp";
+import m19 from "../../assets/photos/thumbs/m/photo-19.webp";
+import m20 from "../../assets/photos/thumbs/m/photo-20.webp";
+import m21 from "../../assets/photos/thumbs/m/photo-21.webp";
+import m22 from "../../assets/photos/thumbs/m/photo-22.webp";
+import m23 from "../../assets/photos/thumbs/m/photo-23.webp";
+import m24 from "../../assets/photos/thumbs/m/photo-24.webp";
+import m25 from "../../assets/photos/thumbs/m/photo-25.webp";
+import m26 from "../../assets/photos/thumbs/m/photo-26.webp";
+import m27 from "../../assets/photos/thumbs/m/photo-27.webp";
+import m29 from "../../assets/photos/thumbs/m/photo-29.webp";
+import m30 from "../../assets/photos/thumbs/m/photo-30.webp";
+import m31 from "../../assets/photos/thumbs/m/photo-31.webp";
 
-/** The bundled photographs, in the order the source's data has them. */
+import s00 from "../../assets/photos/thumbs/s/photo-00.webp";
+import s02 from "../../assets/photos/thumbs/s/photo-02.webp";
+import s03 from "../../assets/photos/thumbs/s/photo-03.webp";
+import s04 from "../../assets/photos/thumbs/s/photo-04.webp";
+import s05 from "../../assets/photos/thumbs/s/photo-05.webp";
+import s06 from "../../assets/photos/thumbs/s/photo-06.webp";
+import s07 from "../../assets/photos/thumbs/s/photo-07.webp";
+import s08 from "../../assets/photos/thumbs/s/photo-08.webp";
+import s09 from "../../assets/photos/thumbs/s/photo-09.webp";
+import s11 from "../../assets/photos/thumbs/s/photo-11.webp";
+import s12 from "../../assets/photos/thumbs/s/photo-12.webp";
+import s13 from "../../assets/photos/thumbs/s/photo-13.webp";
+import s15 from "../../assets/photos/thumbs/s/photo-15.webp";
+import s16 from "../../assets/photos/thumbs/s/photo-16.webp";
+import s17 from "../../assets/photos/thumbs/s/photo-17.webp";
+import s18 from "../../assets/photos/thumbs/s/photo-18.webp";
+import s19 from "../../assets/photos/thumbs/s/photo-19.webp";
+import s20 from "../../assets/photos/thumbs/s/photo-20.webp";
+import s21 from "../../assets/photos/thumbs/s/photo-21.webp";
+import s22 from "../../assets/photos/thumbs/s/photo-22.webp";
+import s23 from "../../assets/photos/thumbs/s/photo-23.webp";
+import s24 from "../../assets/photos/thumbs/s/photo-24.webp";
+import s25 from "../../assets/photos/thumbs/s/photo-25.webp";
+import s26 from "../../assets/photos/thumbs/s/photo-26.webp";
+import s27 from "../../assets/photos/thumbs/s/photo-27.webp";
+import s29 from "../../assets/photos/thumbs/s/photo-29.webp";
+import s30 from "../../assets/photos/thumbs/s/photo-30.webp";
+import s31 from "../../assets/photos/thumbs/s/photo-31.webp";
+
+import xs00 from "../../assets/photos/thumbs/xs/photo-00.webp";
+import xs02 from "../../assets/photos/thumbs/xs/photo-02.webp";
+import xs03 from "../../assets/photos/thumbs/xs/photo-03.webp";
+import xs04 from "../../assets/photos/thumbs/xs/photo-04.webp";
+import xs05 from "../../assets/photos/thumbs/xs/photo-05.webp";
+import xs06 from "../../assets/photos/thumbs/xs/photo-06.webp";
+import xs07 from "../../assets/photos/thumbs/xs/photo-07.webp";
+import xs08 from "../../assets/photos/thumbs/xs/photo-08.webp";
+import xs09 from "../../assets/photos/thumbs/xs/photo-09.webp";
+import xs11 from "../../assets/photos/thumbs/xs/photo-11.webp";
+import xs12 from "../../assets/photos/thumbs/xs/photo-12.webp";
+import xs13 from "../../assets/photos/thumbs/xs/photo-13.webp";
+import xs15 from "../../assets/photos/thumbs/xs/photo-15.webp";
+import xs16 from "../../assets/photos/thumbs/xs/photo-16.webp";
+import xs17 from "../../assets/photos/thumbs/xs/photo-17.webp";
+import xs18 from "../../assets/photos/thumbs/xs/photo-18.webp";
+import xs19 from "../../assets/photos/thumbs/xs/photo-19.webp";
+import xs20 from "../../assets/photos/thumbs/xs/photo-20.webp";
+import xs21 from "../../assets/photos/thumbs/xs/photo-21.webp";
+import xs22 from "../../assets/photos/thumbs/xs/photo-22.webp";
+import xs23 from "../../assets/photos/thumbs/xs/photo-23.webp";
+import xs24 from "../../assets/photos/thumbs/xs/photo-24.webp";
+import xs25 from "../../assets/photos/thumbs/xs/photo-25.webp";
+import xs26 from "../../assets/photos/thumbs/xs/photo-26.webp";
+import xs27 from "../../assets/photos/thumbs/xs/photo-27.webp";
+import xs29 from "../../assets/photos/thumbs/xs/photo-29.webp";
+import xs30 from "../../assets/photos/thumbs/xs/photo-30.webp";
+import xs31 from "../../assets/photos/thumbs/xs/photo-31.webp";
+
+/** Tier 0 (1 col): full-res bundled photographs (640-960px). */
 export const assets: ImageAsset[] = [
   photo00, photo02, photo03, photo04, photo05, photo06, photo07, photo08, photo09,
   photo11, photo12, photo13, photo15, photo16, photo17, photo18, photo19, photo20,
@@ -69,14 +128,76 @@ export const assets: ImageAsset[] = [
   photo31,
 ];
 
-/** Pre-downsampled 160px thumbnails for dense zoom levels (9 and 13 columns), cutting
- * GPU texture memory and sampling bandwidth by ~16x where tiles are 30-45 dp wide. */
-export const thumbAssets: ImageAsset[] = [
-  thumb00, thumb02, thumb03, thumb04, thumb05, thumb06, thumb07, thumb08, thumb09,
-  thumb11, thumb12, thumb13, thumb15, thumb16, thumb17, thumb18, thumb19, thumb20,
-  thumb21, thumb22, thumb23, thumb24, thumb25, thumb26, thumb27, thumb29, thumb30,
-  thumb31,
+/** Tier 1 (3 cols): 256px WebP q=78 (~7.6 KB/file). */
+export const thumbM: ImageAsset[] = [
+  m00, m02, m03, m04, m05, m06, m07, m08, m09,
+  m11, m12, m13, m15, m16, m17, m18, m19, m20,
+  m21, m22, m23, m24, m25, m26, m27, m29, m30,
+  m31,
 ];
+
+/** Tier 2 (5 cols): 144px WebP q=72 (~2.5 KB/file). */
+export const thumbS: ImageAsset[] = [
+  s00, s02, s03, s04, s05, s06, s07, s08, s09,
+  s11, s12, s13, s15, s16, s17, s18, s19, s20,
+  s21, s22, s23, s24, s25, s26, s27, s29, s30,
+  s31,
+];
+
+/** Tier 3 (9 & 13 cols): 72px WebP q=64 (~0.78 KB/file, ~14 KB RGBA each). */
+export const thumbXS: ImageAsset[] = [
+  xs00, xs02, xs03, xs04, xs05, xs06, xs07, xs08, xs09,
+  xs11, xs12, xs13, xs15, xs16, xs17, xs18, xs19, xs20,
+  xs21, xs22, xs23, xs24, xs25, xs26, xs27, xs29, xs30,
+  xs31,
+];
+
+/** Default dense thumbnail export (kept for test compatibility). */
+export const thumbAssets: ImageAsset[] = thumbXS;
+
+const TIERS: readonly (readonly ImageAsset[])[] = [assets, thumbM, thumbS, thumbXS];
+
+export const TIER_ORIG = 0;
+export const TIER_M = 1;
+export const TIER_S = 2;
+export const TIER_XS = 3;
+
+export const MASK_XS = 1;
+export const MASK_S = 2;
+export const MASK_M = 4;
+export const MASK_ORIG = 8;
+
+/** Hysteresis byte watermarks for heavy tiers (Tier 0 full-res + Tier 1 256px WebP). */
+export const HIGH_WATERMARK_BYTES = 48 * 1024 * 1024;
+export const LOW_WATERMARK_BYTES = 32 * 1024 * 1024;
+/** Idle delay before running an LRU eviction sweep (frozen during active gestures). */
+export const IDLE_SWEEP_DELAY_MS = 400;
+/** Maximum concurrent heavy-tier prefetches to prevent decode/upload bursts. */
+export const MAX_CONCURRENT_LOADS = 2;
+/** Max heavy-tier entries evicted per idle sweep slice so UI thread never stalls. */
+export const MAX_EVICTIONS_PER_SWEEP = 4;
+
+const SOURCE_COUNT = assets.length;
+
+function tierBit(tier: number): number {
+  if (tier === TIER_XS) return MASK_XS;
+  if (tier === TIER_S) return MASK_S;
+  if (tier === TIER_M) return MASK_M;
+  return MASK_ORIG;
+}
+
+/** Maps grid zoom level (0..4) to quality tier (0=full, 1=256px, 2=144px, 3=72px). */
+export function tierForLevel(level: number): number {
+  if (level <= 0) return TIER_ORIG;
+  if (level === 1) return TIER_M;
+  if (level === 2) return TIER_S;
+  return TIER_XS;
+}
+
+/** Returns the ImageAsset for a photo source at the requested quality tier (0..3). */
+export function assetForTier(source: number, tier: number): ImageAsset | undefined {
+  return TIERS[clamp(tier, 0, 3)][source];
+}
 
 export interface Photo {
   /** Index into `assets`. */
@@ -96,9 +217,306 @@ export const prefix: number[] = [0];
 /** Decoded pixel size per bundled photograph. */
 export const sizes: PixelSize[] = [];
 
+/** Synchronous readiness bitmask per source (MASK_XS | MASK_S | MASK_M | MASK_ORIG). */
+export const readyMask = new Uint8Array(SOURCE_COUNT);
+/** In-flight decode bitmask per source. */
+const loadingMask = new Uint8Array(SOURCE_COUNT);
+/** Active view binding refCount per (source * 4 + tier). Entries with refCount > 0 cannot be evicted. */
+const refCounts = new Int32Array(SOURCE_COUNT * 4);
+
+interface LruEntry {
+  src: number;
+  tier: number;
+  bytes: number;
+}
+
+/** Heavy-tier (Tier 0 + Tier 1) LRU pool ordered from oldest (head) to newest (tail). */
+const heavyLru = new Map<number, LruEntry>();
+let heavyLruBytes = 0;
+
+/** Decoded RGBA byte estimate for a (source, tier) entry. */
+export function estimateTierBytes(src: number, tier: number): number {
+  const s = sizes[src];
+  const baseW = s && s.width > 0 ? s.width : (assets[src]?.size.width || 640);
+  const baseH = s && s.height > 0 ? s.height : (assets[src]?.size.height || 480);
+  if (tier === TIER_ORIG) return baseW * baseH * 4;
+  if (tier === TIER_M) {
+    const scale = 256 / Math.max(baseW, baseH);
+    const w = Math.max(1, Math.round(baseW * scale));
+    const h = Math.max(1, Math.round(baseH * scale));
+    return w * h * 4;
+  }
+  if (tier === TIER_S) {
+    const scale = 144 / Math.max(baseW, baseH);
+    return Math.max(1, Math.round(baseW * scale)) * Math.max(1, Math.round(baseH * scale)) * 4;
+  }
+  const scale = 72 / Math.max(baseW, baseH);
+  return Math.max(1, Math.round(baseW * scale)) * Math.max(1, Math.round(baseH * scale)) * 4;
+}
+
+function lruKey(src: number, tier: number): number {
+  return (src << 2) | tier;
+}
+
+function touchHeavyLru(src: number, tier: number): void {
+  if (tier > TIER_M) return;
+  const key = lruKey(src, tier);
+  const existing = heavyLru.get(key);
+  if (existing) {
+    heavyLru.delete(key);
+    heavyLru.set(key, existing);
+  }
+}
+
+function markHeavyReady(src: number, tier: number): void {
+  const bit = tierBit(tier);
+  readyMask[src] |= bit;
+  if (tier <= TIER_M) {
+    const key = lruKey(src, tier);
+    const existing = heavyLru.get(key);
+    if (existing) {
+      heavyLru.delete(key);
+      heavyLru.set(key, existing);
+    } else {
+      const bytes = estimateTierBytes(src, tier);
+      heavyLru.set(key, { src, tier, bytes });
+      heavyLruBytes += bytes;
+    }
+  }
+}
+
+/**
+ * Resolves the best READY tier for `photoIndex` when `desiredTier` is requested.
+ * Never returns an unready heavy tier (Tier 0 / Tier 1):
+ * 1. If `desiredTier` is ready -> returns `desiredTier`.
+ * 2. If `allowHigherFallback` and a sharper heavy tier (e.g. Tier 0 when zooming 1 -> 3)
+ *    is already cached -> borrows that ready higher tier to avoid unnecessary downgrade/swap.
+ * 3. Otherwise falls back downward (`desiredTier + 1 .. TIER_XS`) to the nearest ready tier
+ *    (guaranteed non-empty because Tier 2/3 are permanently resident).
+ */
+export function resolveReadyTier(
+  photoIndex: number,
+  desiredTier: number,
+  allowHigherFallback = true,
+): number {
+  const photo = photos[photoIndex];
+  if (!photo) return TIER_XS;
+  const src = photo.source;
+  const mask = readyMask[src];
+
+  if (mask & tierBit(desiredTier)) {
+    touchHeavyLru(src, desiredTier);
+    return desiredTier;
+  }
+
+  if (allowHigherFallback) {
+    for (let t = desiredTier - 1; t >= TIER_ORIG; t--) {
+      if (mask & tierBit(t)) {
+        touchHeavyLru(src, t);
+        return t;
+      }
+    }
+  }
+
+  for (let t = desiredTier + 1; t <= TIER_XS; t++) {
+    if (mask & tierBit(t)) {
+      touchHeavyLru(src, t);
+      return t;
+    }
+  }
+
+  return TIER_XS;
+}
+
+/** Increments active view binding reference count for `(photoIndex, tier)`. */
+export function retainTier(photoIndex: number, tier: number): void {
+  const photo = photos[photoIndex];
+  if (!photo) return;
+  const src = photo.source;
+  refCounts[lruKey(src, tier)]++;
+  touchHeavyLru(src, tier);
+}
+
+/** Decrements active view binding reference count for `(photoIndex, tier)`. Does NOT evict immediately. */
+export function releaseTier(photoIndex: number, tier: number): void {
+  const photo = photos[photoIndex];
+  if (!photo) return;
+  const key = lruKey(photo.source, tier);
+  if (refCounts[key] > 0) refCounts[key]--;
+}
+
+export function getTierRefCount(photoIndex: number, tier: number): number {
+  const photo = photos[photoIndex];
+  if (!photo) return 0;
+  return refCounts[lruKey(photo.source, tier)];
+}
+
+export function getHeavyLruBytes(): number {
+  return heavyLruBytes;
+}
+
+/**
+ * Hysteresis LRU sweep for heavy tiers (Tier 0 + Tier 1).
+ * Must only be invoked when gestures/animations are idle:
+ * - No-op when `heavyLruBytes <= highWatermark`.
+ * - Evicts oldest entries with `refCount === 0` until `heavyLruBytes <= lowWatermark`.
+ * - Never evicts any entry with `refCount > 0` or permanent base tiers (Tier 2 / Tier 3).
+ */
+export function sweepHeavyLru(
+  highWatermark: number = HIGH_WATERMARK_BYTES,
+  lowWatermark: number = LOW_WATERMARK_BYTES,
+  maxEvictions: number = Number.POSITIVE_INFINITY,
+): number {
+  if (heavyLruBytes <= highWatermark) return 0;
+  let evicted = 0;
+  for (const [key, entry] of heavyLru) {
+    if (heavyLruBytes <= lowWatermark || evicted >= maxEvictions) break;
+    if (refCounts[key] > 0) continue;
+    heavyLru.delete(key);
+    heavyLruBytes = Math.max(0, heavyLruBytes - entry.bytes);
+    readyMask[entry.src] &= ~tierBit(entry.tier);
+    evicted++;
+  }
+  return evicted;
+}
+
+// ---------------------------------------------------------------------------
+// Epoch-guarded, center-first async decode scheduler for heavy tiers (0 & 1)
+// ---------------------------------------------------------------------------
+
+export interface TierLoadRequest {
+  photoIndex: number;
+  tier: number;
+  /** Distance from viewport center (smaller = higher priority). */
+  dist: number;
+}
+
+interface QueuedTask {
+  epoch: number;
+  src: number;
+  tier: number;
+  dist: number;
+}
+
+type PrefetchFn = (asset: ImageAsset) => Promise<void>;
+
+let prefetchImpl: PrefetchFn = (asset) => Image.prefetch(asset);
+let currentEpoch = 0;
+let pendingQueue: QueuedTask[] = [];
+let activeLoads = 0;
+let onReadyListener: (() => void) | null = null;
+let droppedStaleTasks = 0;
+
+export function setOnTierReadyListener(fn: (() => void) | null): void {
+  onReadyListener = fn;
+}
+
+/** Increments the decode epoch so older queued tasks are discarded before decoding. */
+export function advanceLoadEpoch(): number {
+  currentEpoch++;
+  return currentEpoch;
+}
+
+export function getLoadEpoch(): number {
+  return currentEpoch;
+}
+
+function pumpDecodeQueue(): void {
+  while (activeLoads < MAX_CONCURRENT_LOADS && pendingQueue.length > 0) {
+    const task = pendingQueue.shift()!;
+    if (task.epoch !== currentEpoch) {
+      droppedStaleTasks++;
+      continue;
+    }
+    const bit = tierBit(task.tier);
+    if ((readyMask[task.src] & bit) || (loadingMask[task.src] & bit)) {
+      continue;
+    }
+    const asset = assetForTier(task.src, task.tier);
+    if (!asset) continue;
+
+    loadingMask[task.src] |= bit;
+    activeLoads++;
+    void prefetchImpl(asset)
+      .then(() => {
+        loadingMask[task.src] &= ~bit;
+        markHeavyReady(task.src, task.tier);
+        onReadyListener?.();
+      })
+      .catch(() => {
+        loadingMask[task.src] &= ~bit;
+      })
+      .finally(() => {
+        activeLoads--;
+        pumpDecodeQueue();
+      });
+  }
+}
+
+/**
+ * Replaces the pending heavy-tier decode queue with `requests` for `epoch`, sorted
+ * center-first (`dist` ascending) and deduplicated by `(source, tier)`.
+ * Stale-epoch items are dropped before decoding begins.
+ */
+export function scheduleTierLoads(
+  epoch: number,
+  requests: readonly TierLoadRequest[],
+): void {
+  if (epoch !== currentEpoch || !photos.length) return;
+  const bestByKey = new Map<number, QueuedTask>();
+  for (let i = 0; i < requests.length; i++) {
+    const req = requests[i];
+    if (req.tier > TIER_M || req.tier < TIER_ORIG) continue;
+    const photo = photos[req.photoIndex];
+    if (!photo) continue;
+    const src = photo.source;
+    const bit = tierBit(req.tier);
+    if ((readyMask[src] & bit) || (loadingMask[src] & bit)) continue;
+    const key = lruKey(src, req.tier);
+    const prev = bestByKey.get(key);
+    if (!prev || req.dist < prev.dist) {
+      bestByKey.set(key, { epoch, src, tier: req.tier, dist: req.dist });
+    }
+  }
+  const sorted = Array.from(bestByKey.values());
+  sorted.sort((a, b) => a.dist - b.dist);
+  pendingQueue = sorted;
+  pumpDecodeQueue();
+}
+
+/** Test helpers for deterministic cache/queue/LRU verification. */
+export const photoCacheTestApi = {
+  setPrefetchImpl(fn: PrefetchFn | null): void {
+    prefetchImpl = fn ?? ((asset) => Image.prefetch(asset));
+  },
+  resetHeavyCache(): void {
+    heavyLru.clear();
+    heavyLruBytes = 0;
+    refCounts.fill(0);
+    pendingQueue = [];
+    activeLoads = 0;
+    droppedStaleTasks = 0;
+    for (let i = 0; i < SOURCE_COUNT; i++) {
+      readyMask[i] &= (MASK_XS | MASK_S);
+      loadingMask[i] = 0;
+    }
+  },
+  markReadyForTest(photoIndex: number, tier: number): void {
+    const photo = photos[photoIndex];
+    if (!photo) return;
+    markHeavyReady(photo.source, tier);
+  },
+  getPendingQueue(): readonly QueuedTask[] {
+    return pendingQueue;
+  },
+  getDroppedStaleTasks(): number {
+    return droppedStaleTasks;
+  },
+};
+
 let loadPromise: Promise<void> | null = null;
 
-/** Asks each photograph its pixel size, then builds the records and the prefix sums. */
+/** Asks each photograph its pixel size, builds records/prefix sums, and preloads base Tier 2/3 WebPs. */
 export function loadPhotos(): Promise<void> {
   if (loadPromise) return loadPromise;
   loadPromise = (async () => {
@@ -133,10 +551,19 @@ export function loadPhotos(): Promise<void> {
     prefix.push(0);
     for (let i = 0; i < COUNT; i++) prefix.push(prefix[i] + photos[i].ratio);
 
-    // Warm the cache: every tile that mounts later has its bytes already decoded.
+    // Preload permanent base tiers: Tier 3 (72px WebP, ~0.38 MB) + Tier 2 (144px WebP, ~1.5 MB).
+    // Heavy tiers (Tier 1 256px & Tier 0 full-res) are loaded on demand via scheduleTierLoads().
     await Promise.all([
-      ...assets.map((a) => Image.prefetch(a).catch(() => {})),
-      ...thumbAssets.map((a) => Image.prefetch(a).catch(() => {})),
+      ...thumbXS.map((a, idx) =>
+        Image.prefetch(a)
+          .then(() => { readyMask[idx] |= MASK_XS; })
+          .catch(() => { readyMask[idx] |= MASK_XS; }),
+      ),
+      ...thumbS.map((a, idx) =>
+        Image.prefetch(a)
+          .then(() => { readyMask[idx] |= MASK_S; })
+          .catch(() => { readyMask[idx] |= MASK_S; }),
+      ),
     ]);
   })();
   return loadPromise;

@@ -117,8 +117,8 @@ function tileFor(
  * pre-warmed invisible planes at 8/frame keeps every frame well inside budget.
  */
 const NEW_TILES_PER_FRAME = 24;
-const MORPH_TILES_PER_FRAME = 12;
-const WARM_TILES_PER_FRAME = 4;
+const MORPH_TILES_PER_FRAME = 24;
+const WARM_TILES_PER_FRAME = 8;
 /** The keys each level drew last frame, and the viewport they were drawn for. */
 const drawn = new Map<number, Set<string>>();
 let drawnW = 0;
@@ -308,7 +308,10 @@ export function computeFrame(state: GridState, now: number): Frame {
     // half the tile count, which is critical at 9 -> 13 columns).
     const u = clamp((t - 0.06) / 0.88, 0, 1);
     const crossfade = u * u * (3 - 2 * u);
-    const alphaA = 1 - crossfade > 0.999 ? 1 : 1 - crossfade;
+    const rawAlphaA = 1 - crossfade >= 0.995 ? 1 : (1 - crossfade <= 0.005 ? 0 : 1 - crossfade);
+    const alphaA = state.fadeAlpha !== null
+      ? (state.fadeAlpha >= 0.995 ? 1 : (state.fadeAlpha <= 0.005 ? 0 : state.fadeAlpha))
+      : rawAlphaA;
 
     // Visible planes run first so they always get priority over the invisible pre-warm
     // plane for the per-frame tile creation budget. planeB (wider, sxB >= 1) always

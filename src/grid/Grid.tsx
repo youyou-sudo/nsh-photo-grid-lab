@@ -1,15 +1,96 @@
-// The plane / tile / focal / ring views that replace the canvas.
+// The plane / tile / focal / ring views backed by native <Image> views.
 //
-// Each style object reads the frame signal inline, so NSH rebuilds it and sends
-// only the properties that changed: no View is recreated while the grid moves.
+// Zero-flash 4-tier loading guarantees:
+// 1. Every <Image> binds strictly `resolveReadyTier(index, desiredTier)` — never an
+//    unready Tier 0/1 asset — plus a permanently resident TIER_XS placeholder.
+// 2. When background decoding finishes, visible slots upgrade smoothly within a
+//    per-frame budget (`UPGRADES_PER_FRAME = 3`) and only when upgrades are allowed
+//    (suppressed during high-speed cross-level pinching).
+// 3. Every mounted slot tracks retainTier/releaseTier refCounts so active textures
+//    can never be evicted by the idle hysteresis LRU sweep.
 
-import { Image, View, type ImageStyle } from "nsh";
+import {
+  Image,
+  View,
+  cleanup,
+  createAnimatedValue,
+  type ImageStyle,
+} from "nsh";
 import { frameSignal } from "./engine";
-import type { Focal, Plane, Ring, Tile } from "./frame";
-import { assets, photos, sizes, thumbAssets } from "./photos";
+import type { Focal, Frame, Plane, Ring, Tile } from "./frame";
+import {
+  TIER_M,
+  TIER_ORIG,
+  TIER_XS,
+  assetForTier,
+  photos,
+  releaseTier,
+  resolveReadyTier,
+  retainTier,
+  sizes,
+  tierForLevel,
+} from "./photos";
 
-/** The crop point per record, as CSS object-position. It depends on nothing but the
- * record, so it is built once: the grid asks for it on every tile, every frame. */
+/** Strict per-VSync upgrade budgets by tier to eliminate Slow bitmap uploads & 24ms spikes:
+ * - Tier 0 (full-res): max 1 slot per VSync (and exclusively — no other heavy upgrade in same frame)
+ * - Tier 1 (256px WebP): max 2 slots per VSync */
+export const TIER0_UPGRADES_PER_FRAME = 1;
+export const TIER1_UPGRADES_PER_FRAME = 2;
+
+let upgradeFrameRef: Frame | null = null;
+let frameTier0Upgrades = 0;
+let frameTier1Upgrades = 0;
+let pendingTierUpgrades = false;
+let upgradesAllowed = true;
+let tier0UpgradesAllowed = true;
+
+export function setAllowTierUpgrades(allowed: boolean, allowTier0: boolean = allowed): void {
+  upgradesAllowed = allowed;
+  tier0UpgradesAllowed = allowed && allowTier0;
+}
+
+/** True when sharper tiers are already ready in memory and waiting on the per-frame upgrade budget. */
+export function hasPendingTierUpgrades(): boolean {
+  return pendingTierUpgrades;
+}
+
+function beginUpgradeFrame(frame: Frame): void {
+  if (frame !== upgradeFrameRef) {
+    upgradeFrameRef = frame;
+    frameTier0Upgrades = 0;
+    frameTier1Upgrades = 0;
+    pendingTierUpgrades = false;
+  }
+}
+
+/** Pure helper: checks whether upgrading a slot to `targetTier` fits this frame's budget. */
+export function canConsumeTierUpgrade(
+  targetTier: number,
+  t0Used: number,
+  t1Used: number,
+  allowAll: boolean,
+  allowT0: boolean,
+): boolean {
+  if (!allowAll) return false;
+  if (targetTier === TIER_ORIG) {
+    return allowT0 && t0Used < TIER0_UPGRADES_PER_FRAME && t1Used === 0;
+  }
+  if (targetTier === TIER_M) {
+    return t0Used === 0 && t1Used < TIER1_UPGRADES_PER_FRAME;
+  }
+  return true;
+}
+
+function tryConsumeUpgrade(targetTier: number): boolean {
+  if (!canConsumeTierUpgrade(targetTier, frameTier0Upgrades, frameTier1Upgrades, upgradesAllowed, tier0UpgradesAllowed)) {
+    return false;
+  }
+  if (targetTier === TIER_ORIG) frameTier0Upgrades++;
+  else if (targetTier === TIER_M) frameTier1Upgrades++;
+  return true;
+}
+
+/** The crop point per record, as CSS object-position. Built once per record. */
 const positions: string[] = [];
 
 function positionOf(index: number, photo: { cropX: number; cropY: number }): string {
@@ -20,37 +101,20 @@ function positionOf(index: number, photo: { cropX: number; cropY: number }): str
   return value;
 }
 
-/** The tile's photograph, positioned on the compositor via transform and cropped by
- * Image's own cover fit — no wrapper View or per-tile overflow clip needed. */
-const tileStyleCache = new WeakMap<Tile, ImageStyle>();
-
-function tileStyle(tile: Tile): ImageStyle {
-  const cached = tileStyleCache.get(tile);
-  if (cached !== undefined) return cached;
-  const photo = photos[tile.index];
-  const size = photo ? sizes[photo.source] : undefined;
-  let style: ImageStyle;
-  if (!photo || !size || !size.width || !size.height || tile.width <= 0 || tile.height <= 0) {
-    style = { position: "absolute", left: 0, top: 0, width: 0, height: 0 };
-  } else {
-    style = {
-      position: "absolute",
-      left: 0,
-      top: 0,
-      width: tile.width,
-      height: tile.height,
-      transform: [{ translateX: tile.left }, { translateY: tile.top }],
-      objectFit: "cover",
-      objectPosition: positionOf(tile.index, photo),
-    };
-  }
-  tileStyleCache.set(tile, style);
-  return style;
-}
-
 /** Fixed layout box for FocalView so pinching scales it on the compositor via transform
  * instead of mutating width/height (which triggers Android requestLayout() every frame). */
 const FOCAL_BASE = 200;
+
+/** Parked pool slots use display: "none" (Android View.GONE) so HWUI skips them
+ * completely during RenderNode traversal and draw-command issue. */
+const PARKED_STYLE: ImageStyle = {
+  display: "none",
+  position: "absolute",
+  left: 0,
+  top: 0,
+  width: 0,
+  height: 0,
+};
 
 /** The focal photograph's style, positioned and scaled purely on the compositor. */
 function focalStyle(focal: Focal): ImageStyle {
@@ -77,46 +141,86 @@ function focalStyle(focal: Focal): ImageStyle {
   };
 }
 
-function srcFor(index: number, dense = false) {
+function srcFor(index: number, tier: number) {
   const photo = photos[index];
   if (!photo) return undefined;
-  return dense ? thumbAssets[photo.source] : assets[photo.source];
+  return assetForTier(photo.source, tier);
 }
 
-const PARKED_STYLE: ImageStyle = { position: "absolute", left: 0, top: 0, width: 0, height: 0 };
+/** Permanently resident 72px WebP placeholder so native <Image> never flashes white on src swap. */
+function placeholderFor(index: number) {
+  const photo = photos[index];
+  if (!photo) return undefined;
+  return assetForTier(photo.source, TIER_XS);
+}
+
+/** Cached AnimatedValue channel that skips redundant native writes when unchanged. */
+function makeChannel(initial: number) {
+  const anim = createAnimatedValue(initial);
+  let last = initial;
+  return {
+    anim,
+    set(v: number) {
+      if (v !== last) {
+        last = v;
+        anim.set(v);
+      }
+    },
+  };
+}
 
 interface PooledSlot {
   slotKey: string;
   tile: Tile | null;
-  dense: boolean;
+  /** Last bound photo index, kept when parked so ImageView never clears to white. */
+  lastIndex: number;
+  /** Bound READY quality tier (0=full, 1=256px WebP, 2=144px WebP, 3=72px WebP). */
+  tier: number;
+  /** Whether this slot currently holds a refCount on `(lastIndex, tier)`. */
+  retained: boolean;
 }
 
 /**
- * Per-plane tile slot pool.
- *
- * Surviving tiles keep their exact slot key, array position, and PooledSlot object
- * reference so <Each> skips them completely. Entering tiles recycle the slot keys of
- * exiting tiles in-place, updating only compositor transform + src + objectPosition
- * with zero native view creation, destruction, or container relayout.
+ * Per-plane tile slot pool with zero-flash ready-tier binding, per-frame upgrade
+ * budgeting, and LRU refCount lifecycle management.
  */
 function createSlotPool() {
   let slots: PooledSlot[] = [];
   let nextId = 0;
 
-  return function sync(plane: Plane): PooledSlot[] {
-    const incoming = plane.tiles;
-    // Use 160px thumbnails at 5/9/13 columns (levels 2/3/4) to cut GPU texture bandwidth
-    // by 16x during dual-plane pinch scaling while keeping 1/3 columns at full 640px.
-    const dense = plane.level >= 2;
+  function releaseSlot(slot: PooledSlot): void {
+    if (slot.retained) {
+      releaseTier(slot.lastIndex, slot.tier);
+      slot.retained = false;
+    }
+  }
 
-    // Fast path: when every tile object and density is unchanged (most scroll frames),
+  function releaseAll(): void {
+    for (let i = 0; i < slots.length; i++) releaseSlot(slots[i]);
+  }
+
+  function sync(plane: Plane, frame: Frame): PooledSlot[] {
+    beginUpgradeFrame(frame);
+    const incoming = plane.tiles;
+    const desiredTier = tierForLevel(plane.level);
+
+    // Fast path: when every tile object is unchanged and no slot needs an upgrade right now,
     // return the exact same array reference so <Each> skips reconciliation completely.
     if (incoming.length === slots.length) {
       let same = true;
       for (let i = 0; i < slots.length; i++) {
-        if (slots[i].tile !== incoming[i] || slots[i].dense !== dense) {
+        const slot = slots[i];
+        if (slot.tile !== incoming[i]) {
           same = false;
           break;
+        }
+        const readyTier = resolveReadyTier(incoming[i].index, desiredTier, true);
+        if (readyTier < slot.tier) {
+          if (canConsumeTierUpgrade(readyTier, frameTier0Upgrades, frameTier1Upgrades, upgradesAllowed, tier0UpgradesAllowed)) {
+            same = false;
+            break;
+          }
+          pendingTierUpgrades = true;
         }
       }
       if (same) return slots;
@@ -136,11 +240,34 @@ function createSlotPool() {
       const match = slot.tile !== null ? incomingMap.get(slot.tile.key) : undefined;
       if (match !== undefined) {
         seen.add(match.key);
-        next.push(
-          slot.tile === match && slot.dense === dense
-            ? slot
-            : { slotKey: slot.slotKey, tile: match, dense },
-        );
+        const readyTier = resolveReadyTier(match.index, desiredTier, true);
+        let nextTier = slot.tier;
+        if (slot.tile === match) {
+          // Surviving tile: only upgrade smoothly within tier-specific per-frame budget.
+          if (readyTier < slot.tier) {
+            if (tryConsumeUpgrade(readyTier)) {
+              nextTier = readyTier;
+            } else {
+              pendingTierUpgrades = true;
+            }
+          }
+        } else {
+          nextTier = readyTier;
+        }
+
+        if (slot.tile === match && nextTier === slot.tier && slot.retained) {
+          next.push(slot);
+        } else {
+          releaseSlot(slot);
+          retainTier(match.index, nextTier);
+          next.push({
+            slotKey: slot.slotKey,
+            tile: match,
+            lastIndex: match.index,
+            tier: nextTier,
+            retained: true,
+          });
+        }
       } else {
         freeIdx.push(next.length);
         next.push(slot);
@@ -151,29 +278,56 @@ function createSlotPool() {
     for (let i = 0; i < incoming.length; i++) {
       const tile = incoming[i];
       if (seen.has(tile.key)) continue;
+      const readyTier = resolveReadyTier(tile.index, desiredTier, true);
       if (freeCursor < freeIdx.length) {
         const idx = freeIdx[freeCursor++];
-        next[idx] = { slotKey: next[idx].slotKey, tile, dense };
+        const old = next[idx];
+        releaseSlot(old);
+        retainTier(tile.index, readyTier);
+        next[idx] = {
+          slotKey: old.slotKey,
+          tile,
+          lastIndex: tile.index,
+          tier: readyTier,
+          retained: true,
+        };
       } else {
-        next.push({ slotKey: "s" + (nextId++), tile, dense });
+        retainTier(tile.index, readyTier);
+        next.push({
+          slotKey: "s" + (nextId++),
+          tile,
+          lastIndex: tile.index,
+          tier: readyTier,
+          retained: true,
+        });
       }
     }
 
     if (freeCursor < freeIdx.length) {
       if (plane.promoted) {
-        // While zooming/pinching, park unused slots at 0x0 instead of removing native
-        // views (which triggers ViewGroup.removeView -> requestLayout on every pinch-in frame).
+        // Park unused slots with display: "none" during zoom and release their LRU refCounts.
         for (let i = freeCursor; i < freeIdx.length; i++) {
           const idx = freeIdx[i];
-          if (next[idx].tile !== null) {
-            next[idx] = { slotKey: next[idx].slotKey, tile: null, dense };
+          const old = next[idx];
+          releaseSlot(old);
+          if (old.tile !== null) {
+            next[idx] = {
+              slotKey: old.slotKey,
+              tile: null,
+              lastIndex: old.lastIndex,
+              tier: old.tier,
+              retained: false,
+            };
           }
         }
         slots = next;
         return next;
       }
       const unused = new Set<number>();
-      for (let i = freeCursor; i < freeIdx.length; i++) unused.add(freeIdx[i]);
+      for (let i = freeCursor; i < freeIdx.length; i++) {
+        releaseSlot(next[freeIdx[i]]);
+        unused.add(freeIdx[i]);
+      }
       const compacted: PooledSlot[] = [];
       for (let i = 0; i < next.length; i++) {
         if (!unused.has(i)) compacted.push(next[i]);
@@ -184,35 +338,87 @@ function createSlotPool() {
 
     slots = next;
     return next;
-  };
+  }
+
+  return { sync, releaseAll };
 }
 
-/** One photograph: a single Image view (half the native views, zero per-tile clip). */
-function TileView(props: { slot: PooledSlot }) {
+/** Cached tile style per Tile object (opacity === 1 fast path). */
+const tileStyleCache = new WeakMap<Tile, ImageStyle>();
+
+function tileStyle(tile: Tile, opacity: number): ImageStyle {
+  let base = tileStyleCache.get(tile);
+  if (base === undefined) {
+    const photo = photos[tile.index];
+    const size = photo ? sizes[photo.source] : undefined;
+    if (!photo || !size || !size.width || !size.height || tile.width <= 0 || tile.height <= 0) {
+      base = PARKED_STYLE;
+    } else {
+      base = {
+        position: "absolute",
+        left: 0,
+        top: 0,
+        width: tile.width,
+        height: tile.height,
+        opacity: 1,
+        transform: [{ translateX: tile.left }, { translateY: tile.top }],
+        objectFit: "cover",
+        objectPosition: positionOf(tile.index, photo),
+      };
+    }
+    tileStyleCache.set(tile, base);
+  }
+  if (base === PARKED_STYLE || opacity >= 0.995) return base;
+  // Disjoint leaf ImageView alpha: Android applies Paint.setAlpha() directly with ZERO
+  // full-screen Scratch RenderTarget saveLayer FBO. Quantize to 64 steps to skip micro-diffs.
+  const alpha = opacity <= 0.005 ? 0 : Math.round(opacity * 64) / 64;
+  return { ...base, opacity: alpha };
+}
+
+/** One photograph: a single leaf Image view with permanent TIER_XS placeholder. */
+function TileView(props: { slot: PooledSlot; opacity: number }) {
+  const index = props.slot.tile ? props.slot.tile.index : props.slot.lastIndex;
   return (
     <Image
-      src={props.slot.tile ? srcFor(props.slot.tile.index, props.slot.dense) : undefined}
+      src={srcFor(index, props.slot.tier)}
+      placeholder={placeholderFor(index)}
       fadeDuration={0}
-      style={props.slot.tile ? tileStyle(props.slot.tile) : PARKED_STYLE}
+      style={props.slot.tile ? tileStyle(props.slot.tile, props.opacity) : PARKED_STYLE}
     />
   );
 }
 
-/** One zoom level: a fixed W x H opacity container around a compositor-transformed
- * mosaic whose tiles are recycled via slot pooling. Keeping opacity on the outer View
- * separate from the inner translate/scale transform ensures Android applies group
- * alpha reliably without flashing. */
+/** One zoom level:
+ * - Outer container stays strictly at opacity 1 (never triggers Android's 11.63 MB
+ *   full-screen Scratch RenderTarget saveLayer) and uses display: "none" when opacity <= 0.
+ * - Crossfade opacity is applied per disjoint leaf TileView (zero offscreen FBO).
+ * - Inner container drives translate/scale through native AnimatedValues. */
 function PlaneView(props: { plane: Plane }) {
-  const syncPool = createSlotPool();
+  const pool = createSlotPool();
+  cleanup(() => pool.releaseAll());
+
+  const tx = makeChannel(0);
+  const ty = makeChannel(0);
+  const sx = makeChannel(1);
+  const sy = makeChannel(1);
+
+  function syncPlane(plane: Plane): PooledSlot[] {
+    tx.set(plane.left + plane.offsetX);
+    ty.set(plane.top + plane.offsetY);
+    sx.set(plane.sx);
+    sy.set(plane.sy);
+    return pool.sync(plane, frameSignal());
+  }
+
   return (
     <View
       style={{
+        display: props.plane.opacity <= 0 ? "none" : "flex",
         position: "absolute",
         left: 0,
         top: 0,
         right: 0,
         bottom: 0,
-        opacity: props.plane.opacity,
       }}
     >
       <View
@@ -224,26 +430,45 @@ function PlaneView(props: { plane: Plane }) {
           bottom: 0,
           transformOrigin: "0 0",
           transform: [
-            { translateX: props.plane.left + props.plane.offsetX },
-            { translateY: props.plane.top + props.plane.offsetY },
-            { scaleX: props.plane.sx },
-            { scaleY: props.plane.sy },
+            { translateX: tx.anim },
+            { translateY: ty.anim },
+            { scaleX: sx.anim },
+            { scaleY: sy.anim },
           ],
         }}
       >
-        <Each of={syncPool(props.plane)} key={(slot: PooledSlot) => slot.slotKey}>
-          {(slot: () => PooledSlot) => <TileView slot={slot()} />}
+        <Each of={syncPlane(props.plane)} key={(slot: PooledSlot) => slot.slotKey}>
+          {(slot: () => PooledSlot) => <TileView slot={slot()} opacity={props.plane.opacity} />}
         </Each>
       </View>
     </View>
   );
 }
 
-/** The anchored photograph, shared by both layouts and always opaque. */
+/** The anchored photograph, always bound strictly to a ready tier + resident placeholder. */
 function FocalView(props: { focal: Focal }) {
+  let heldIndex = -1;
+  let heldTier = -1;
+  cleanup(() => {
+    if (heldIndex >= 0) releaseTier(heldIndex, heldTier);
+  });
+
+  function resolveFocalTier(focal: Focal): number {
+    const desired = focal.w >= 240 ? 0 : focal.w >= 100 ? 1 : focal.w >= 60 ? 2 : 3;
+    const ready = resolveReadyTier(focal.index, desired, true);
+    if (focal.index !== heldIndex || ready !== heldTier) {
+      if (heldIndex >= 0) releaseTier(heldIndex, heldTier);
+      retainTier(focal.index, ready);
+      heldIndex = focal.index;
+      heldTier = ready;
+    }
+    return ready;
+  }
+
   return (
     <Image
-      src={srcFor(props.focal.index, false)}
+      src={srcFor(props.focal.index, resolveFocalTier(props.focal))}
+      placeholder={placeholderFor(props.focal.index)}
       fadeDuration={0}
       style={focalStyle(props.focal)}
     />

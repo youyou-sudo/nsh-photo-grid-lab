@@ -4,8 +4,25 @@ import { batch, createAnimatedValue, reduceMotion, signal } from "nsh";
 import type { GestureResponderEvent, KeyEvent, PinchEvent, ViewRef, WheelEvent } from "nsh";
 import { COUNT, LEVELS, clamp, mix } from "./constants";
 import { computeFrame, hitTest, tilesHeldBack, type Frame } from "./frame";
-import { Z_EPS, geometry, layout, maxScroll, planeScale } from "./layout";
-import { formatDate, loadPhotos, photos } from "./photos";
+import { hasPendingTierUpgrades, setAllowTierUpgrades } from "./Grid";
+import { Z_EPS, geometry, layout, lowerBound, maxScroll, pitchFor, planeScale } from "./layout";
+import {
+  HIGH_WATERMARK_BYTES,
+  IDLE_SWEEP_DELAY_MS,
+  LOW_WATERMARK_BYTES,
+  MAX_EVICTIONS_PER_SWEEP,
+  TIER_M,
+  advanceLoadEpoch,
+  formatDate,
+  getHeavyLruBytes,
+  loadPhotos,
+  photos,
+  scheduleTierLoads,
+  setOnTierReadyListener,
+  sweepHeavyLru,
+  tierForLevel,
+  type TierLoadRequest,
+} from "./photos";
 import { createState, type GridState, type Point, type Rect } from "./state";
 import { strings, type Lang } from "../i18n";
 
@@ -85,44 +102,6 @@ export const readySignal = signal(false);
 export const playingSignal = signal(false);
 export const hintSignal = signal(true);
 export const announceSignal = signal("");
-/** What the probe over the grid shows, written four times a second. Writing it on
- * every frame would re-render the probe's own text on every frame, on the budget it
- * measures. */
-export const perfSignal = signal({
-  /** rAF arrivals a second, over the last whole second. */
-  fps: 0,
-  /** The JavaScript side of a frame, in milliseconds: everything tick() does, from
-   * the physics to the views' new geometry, smoothed. */
-  js: 0,
-  /** The share of the last second's frames that missed the display's own budget. */
-  late: 0,
-  /** How many frames that was. */
-  lateCount: 0,
-  /** The refresh rate the budget was taken from, in hertz. */
-  hz: 60,
-  /** The tiles alive in the grid's views. */
-  tiles: 0,
-});
-let cadenceStart = 0;
-let cadenceFrames = 0;
-let cadenceGap = 0;
-/** The window's rAF gaps, kept so "late" can be judged once the window ends: the
- * display's period is not known until the shortest gap of the second has been seen. */
-const CADENCE_ROOM = 1024;
-const cadenceGaps = new Float64Array(CADENCE_ROOM);
-let cadenceGapCount = 0;
-/** The display's period in milliseconds. It falls at once when a shorter gap shows
- * up and creeps back up slowly, so a run of dropped frames cannot talk it into
- * calling itself slow. */
-let cadencePeriod = 16.7;
-let cadenceFps = 0;
-let cadenceLate = 0;
-let cadenceLateCount = 0;
-/** The smoothed JavaScript cost of a frame. */
-let frameCost = 0;
-/** The tiles alive in the grid's views, and the probe's refresh. */
-let liveTiles = 0;
-let perfTimer = 0;
 /** When the chrome around the grid last read its small values. */
 let hudAt = 0;
 /** The date the HUD shows, kept so it is not rebuilt on every frame. */
@@ -155,6 +134,17 @@ let pendingPinchX = 0;
 let pendingPinchY = 0;
 let hasPendingPinch = false;
 
+/** Minimum duration (seconds) for a full 0 <-> 1 crossfade so rapid pinches never flicker. */
+const FADE_DURATION_S = 0.18;
+
+/** Timestamp of the most recent touchMove, used to stop spinning rAF when a held
+ * finger pauses (> 50 ms) so Android's BLAST BufferQueue drains with zero backpressure. */
+let lastInputAt = 0;
+/** Timestamp of the last same-VSync touch commit (coalesces 240Hz+ touch bursts to <=1 commit/VSync). */
+let lastTouchCommitAt = 0;
+/** Minimum gap (ms) between direct touchMove commits (~1 commit per 120 Hz VSync). */
+const TOUCH_COMMIT_COALESCE_MS = 6;
+
 function requestFrame(): void {
   frameDirty = true;
   if (!state.raf) state.raf = requestAnimationFrame(tick);
@@ -171,39 +161,175 @@ function ease(x: number): number {
   return (1 - (1 + k * x) * Math.exp(-k * x)) / base;
 }
 
-function publish(now: number): void {
+/** Pinch speed threshold (zoom levels/sec) above which Tier 0/1 decoding is gated off. */
+export const HIGH_PINCH_VELOCITY = 1.6;
+
+export type InteractionPhase = "idle" | "scrolling" | "pinching" | "settling";
+
+/** Pure helper: determines current interaction phase from engine state flags. */
+export function computeInteractionPhase(
+  pinching: boolean,
+  animating: boolean,
+  scrolling: boolean,
+): InteractionPhase {
+  if (pinching) return "pinching";
+  if (animating) return "settling";
+  if (scrolling) return "scrolling";
+  return "idle";
+}
+
+/** Pure helper: true when active pinching exceeds HIGH_PINCH_VELOCITY (caps decoding to Tier 2). */
+export function isHighSpeedPinch(phase: InteractionPhase, zoomVelocity: number): boolean {
+  return phase === "pinching" && Math.abs(zoomVelocity) > HIGH_PINCH_VELOCITY;
+}
+
+/**
+ * Builds center-first heavy-tier decode requests for `level` around `(scroll, W, H)`:
+ * visible center tiles first, then visible edge tiles, then +/-1 page preload tiles.
+ */
+export function buildCenterFirstRequests(
+  level: number,
+  scroll: number,
+  W: number,
+  H: number,
+  pads: readonly number[],
+): TierLoadRequest[] {
+  const tier = tierForLevel(level);
+  if (tier > TIER_M) return [];
+  const y0 = Math.max(0, scroll - H);
+  const y1 = scroll + 2 * H;
+  const cx = W * 0.5;
+  const cy = scroll + H * 0.44;
+  const c = LEVELS[level];
+  const out: TierLoadRequest[] = [];
+
+  if (c === 1) {
+    const start = Math.max(0, lowerBound(y0, W));
+    const end = Math.min(COUNT, lowerBound(y1, W) + 2);
+    for (let i = start; i < end; i++) {
+      const box = layout(i, 0, W, pads);
+      const dy = (box.y + box.h * 0.5) - cy;
+      out.push({ photoIndex: i, tier, dist: Math.abs(dy) });
+    }
+  } else {
+    const pitch = pitchFor(level, W);
+    const pad = pads[level];
+    const maxRow = Math.ceil((COUNT + pad) / c) - 1;
+    const r0 = Math.max(0, Math.floor(y0 / pitch));
+    const r1 = Math.min(maxRow, Math.floor(y1 / pitch));
+    for (let row = r0; row <= r1; row++) {
+      const rowY = (row + 0.5) * pitch;
+      const dy = rowY - cy;
+      const rowBase = row * c - pad;
+      for (let col = 0; col < c; col++) {
+        const i = rowBase + col;
+        if (i < 0 || i >= COUNT) continue;
+        const dx = (col + 0.5) * pitch - cx;
+        out.push({ photoIndex: i, tier, dist: Math.hypot(dx, dy) });
+      }
+    }
+  }
+  out.sort((a, b) => a.dist - b.dist);
+  return out;
+}
+
+/** Last decode window key so we only reschedule when level, gate, or scroll bucket (>0.5 page) changes. */
+let schedLevel = -1;
+let schedBucket = -1;
+let schedGated = false;
+/** Smoothed zoom velocity (levels/sec) tracked inside tick(). */
+let zoomVelocity = 0;
+let prevTickZ = 1;
+/** Idle LRU sweep timer (cancelled immediately on any gesture/animation). */
+let idleSweepTimer = 0;
+
+function cancelIdleSweep(): void {
+  if (idleSweepTimer) {
+    clearTimeout(idleSweepTimer);
+    idleSweepTimer = 0;
+  }
+}
+
+function scheduleIdleSweep(delayMs: number = IDLE_SWEEP_DELAY_MS): void {
+  cancelIdleSweep();
+  idleSweepTimer = setTimeout(() => {
+    idleSweepTimer = 0;
+    if (
+      state.animation === null
+      && state.fling === null
+      && state.pinch === null
+      && state.drag === null
+      && state.zoomSession === null
+    ) {
+      const evicted = sweepHeavyLru(HIGH_WATERMARK_BYTES, LOW_WATERMARK_BYTES, MAX_EVICTIONS_PER_SWEEP);
+      // If still above low watermark, spread remaining evictions across idle slices so UI never stalls.
+      if (evicted >= MAX_EVICTIONS_PER_SWEEP && getHeavyLruBytes() > LOW_WATERMARK_BYTES) {
+        scheduleIdleSweep(50);
+      }
+    }
+  }, delayMs);
+}
+
+function updateDecodeScheduler(phase: InteractionPhase): void {
+  const gated = isHighSpeedPinch(phase, zoomVelocity);
+  const allowTier0 = !gated && (phase === "idle" || phase === "settling" || Math.abs(zoomVelocity) < 0.6);
+  setAllowTierUpgrades(!gated, allowTier0);
+  if (gated) {
+    if (!schedGated) {
+      schedGated = true;
+      // Bump epoch so any queued Tier 0/1 tasks from before the fast pinch are dropped.
+      advanceLoadEpoch();
+    }
+    return;
+  }
+
+  const targetLevel = state.animation ? Math.round(state.animation.to) : Math.round(state.z);
+  const bucket = Math.floor(state.scroll / Math.max(1, state.H * 0.5));
+  if (!schedGated && targetLevel === schedLevel && bucket === schedBucket) return;
+  schedGated = false;
+  schedLevel = targetLevel;
+  schedBucket = bucket;
+
+  const epoch = advanceLoadEpoch();
+  const requests = buildCenterFirstRequests(targetLevel, state.scroll, state.W, state.H, state.pads);
+  if (requests.length > 0) {
+    scheduleTierLoads(epoch, requests);
+  }
+}
+
+function publish(now: number, phase: InteractionPhase): void {
+  updateDecodeScheduler(phase);
   const frame = computeFrame(state, now);
   state.rects = frame.rects;
-  let tiles = 0;
-  for (const plane of frame.planes) tiles += plane.tiles.length;
-  liveTiles = tiles;
-  // The date pill is hidden (opacity: 0) while morphing, so freeze dateText during
-  // pinches to avoid invisible wrap_content text changes triggering Android requestLayout().
+  const busy = state.zoomSession !== null || state.animation !== null;
+  const pinching = state.pinch !== null;
+  // Freeze text nodes (date HUD and Header density label) during active pinching so no
+  // Text view is reassigned while fingers are moving; everything syncs once settled.
   const lang = langSignal();
-  if ((!frame.morphing && frame.dateIndex !== dateIndex) || lang !== dateLang) {
+  if ((!frame.morphing && !pinching && frame.dateIndex !== dateIndex) || lang !== dateLang) {
     dateIndex = frame.dateIndex;
     dateLang = lang;
     dateText = formatDate(dateIndex, dateLang);
   }
-  const canZoomOut = state.z < 3.995;
-  const canZoomIn = state.z > 0.005;
   const previous = hudSignal();
+  const nextColumns = pinching ? previous.columns : frame.columns;
+  const canZoomOut = pinching ? previous.canZoomOut : state.z < 3.995;
+  const canZoomIn = pinching ? previous.canZoomIn : state.z > 0.005;
   // What the chrome cannot wait for: a new date, a new density, a button that
   // enables itself, the morph that hides the date pill.
   const structural = previous.dateText !== dateText
-    || previous.columns !== frame.columns
+    || previous.columns !== nextColumns
     || previous.canZoomOut !== canZoomOut
     || previous.canZoomIn !== canZoomIn
     || previous.morphing !== frame.morphing;
-  // Update the slider fill bar on the compositor via AnimatedValue (zero relayout),
-  // and only push zoomValueSignal to the native <Slider> once the gesture/animation settles.
+  // Drive both slider fill (scaleX) and thumb (translateX) via native AnimatedValue
+  // RenderNode transforms; only sync the underlying <Slider value> once settled.
   const zoomValue = 4 - state.z;
   const fill = zoomValue / 4;
   if (Math.abs(fill - lastZoomFill) > 0.0002) {
     lastZoomFill = fill;
     zoomFillScale.set(fill);
   }
-  const busy = state.zoomSession !== null || state.animation !== null;
   const zoomMoved = Math.abs(zoomValueSignal() - zoomValue) > 0.0005;
   const writeZoom = zoomMoved && !busy;
   if (structural || writeZoom) {
@@ -212,7 +338,7 @@ function publish(now: number): void {
       if (structural) {
         hudSignal.set({
           dateText,
-          columns: frame.columns,
+          columns: nextColumns,
           canZoomOut,
           canZoomIn,
           morphing: frame.morphing,
@@ -225,10 +351,66 @@ function publish(now: number): void {
   }
 }
 
+/** Advances the time-smoothed crossfade alpha by `dt` seconds; returns true if still moving. */
+function stepFadeAlpha(dt: number): boolean {
+  let fadeAlive = false;
+  const fa = Math.floor(state.z);
+  const ft = state.z - fa;
+  if (state.anchor && ft > Z_EPS && ft < 1 - Z_EPS) {
+    const fu = clamp((ft - 0.06) / 0.88, 0, 1);
+    const targetAlpha = 1 - fu * fu * (3 - 2 * fu);
+    if (state.fadeAlpha === null || state.fadeLevel !== fa) {
+      if (state.fadeLevel >= 0 && fa > state.fadeLevel) {
+        state.fadeAlpha = 1;
+      } else if (state.fadeLevel >= 0 && fa < state.fadeLevel) {
+        state.fadeAlpha = 0;
+      } else {
+        state.fadeAlpha = targetAlpha;
+      }
+      state.fadeLevel = fa;
+      frameDirty = true;
+    }
+    const diff = targetAlpha - state.fadeAlpha;
+    const maxStep = dt / FADE_DURATION_S;
+    if (Math.abs(diff) <= maxStep) {
+      if (diff !== 0) {
+        state.fadeAlpha = targetAlpha;
+        frameDirty = true;
+      }
+    } else {
+      state.fadeAlpha += (diff > 0 ? maxStep : -maxStep);
+      frameDirty = true;
+      fadeAlive = true;
+    }
+  } else if (state.fadeAlpha !== null) {
+    state.fadeAlpha = null;
+    state.fadeLevel = -1;
+    frameDirty = true;
+  }
+  return fadeAlive;
+}
+
+/** Commits coalesced touch input in the same VSync (max once per TOUCH_COMMIT_COALESCE_MS)
+ * to eliminate the extra 1-VSync rAF wait that drives High input latency. */
+function commitTouchSameVsync(now: number, phase: InteractionPhase): void {
+  if (now - lastTouchCommitAt < TOUCH_COMMIT_COALESCE_MS) {
+    requestFrame();
+    return;
+  }
+  const dt = clamp((now - (lastTouchCommitAt || now)) / 1000, 0.001, 0.033);
+  lastTouchCommitAt = now;
+  const instVel = Math.abs(state.z - prevTickZ) / dt;
+  zoomVelocity += (instVel - zoomVelocity) * 0.35;
+  prevTickZ = state.z;
+  cancelIdleSweep();
+  stepFadeAlpha(dt);
+  frameDirty = false;
+  publish(now, phase);
+  keepFrameAlive();
+}
+
 function tick(now: number): void {
   state.raf = 0;
-  const started = performance.now();
-  state.lastGap = state.lastFrame ? now - state.lastFrame : 0;
   const dt = clamp((now - (state.lastFrame || now)) / 1000, 0.001, 0.033);
   state.lastFrame = now;
 
@@ -280,60 +462,47 @@ function tick(now: number): void {
     }
   }
 
-  if (frameDirty || frameSignal().ringAlive || tilesHeldBack()) {
+  // Advance time-smoothed crossfade alpha at a capped rate so fast pinches or finger
+  // jitter never cause abrupt opacity snapping / flickering.
+  const fadeAlive = stepFadeAlpha(dt);
+
+  // Track smoothed zoom velocity (levels/sec) for high-speed pinch gating.
+  const instVel = Math.abs(state.z - prevTickZ) / dt;
+  zoomVelocity += (instVel - zoomVelocity) * 0.35;
+  prevTickZ = state.z;
+
+  const phase = computeInteractionPhase(
+    state.pinch !== null || (state.zoomSession !== null && state.animation === null),
+    state.animation !== null,
+    state.fling !== null || (state.drag !== null && state.drag.moved),
+  );
+  if (phase !== "idle") cancelIdleSweep();
+
+  if (frameDirty || frameSignal().ringAlive || tilesHeldBack() || hasPendingTierUpgrades()) {
     frameDirty = false;
-    publish(now);
+    publish(now, phase);
   }
 
-  // Smoothed, so the readout does not flicker between neighbouring frames.
-  frameCost += (performance.now() - started - frameCost) * 0.08;
-
-  // The cadence, counted here: the arrival gap is what the display actually gave
-  // us, whatever the platform's own monitor would have said.
-  if (!cadenceStart) { cadenceStart = now; cadenceFrames = 0; cadenceGapCount = 0; }
-  if (state.lastGap > 0) {
-    cadenceGap += (state.lastGap - cadenceGap) * 0.08;
-    if (cadenceGapCount < CADENCE_ROOM) cadenceGaps[cadenceGapCount++] = state.lastGap;
-  }
-  cadenceFrames++;
-  const elapsed = now - cadenceStart;
-  if (elapsed >= 1000) {
-    // The display's own period is the shortest gap of the second: what a frame that
-    // made its budget looks like. A fixed 8.33 ms called every frame of a 60 Hz phone
-    // late, so the readout said nothing on the phones it was written for.
-    let shortest = Infinity;
-    for (let i = 0; i < cadenceGapCount; i++) {
-      if (cadenceGaps[i] < shortest) shortest = cadenceGaps[i];
-    }
-    if (cadenceGapCount) cadencePeriod = clamp(Math.min(shortest, cadencePeriod * 1.02), 4, 34);
-    let late = 0;
-    for (let i = 0; i < cadenceGapCount; i++) {
-      if (cadenceGaps[i] > cadencePeriod * 1.5) late++;
-    }
-    cadenceFps = (cadenceFrames * 1000) / elapsed;
-    cadenceLate = cadenceGapCount ? late / cadenceGapCount : 0;
-    cadenceLateCount = late;
-    cadenceStart = now;
-    cadenceFrames = 0;
-    cadenceGapCount = 0;
-  }
-
-  // Keep rAF continuously armed on every VSync while dragging or pinching; dropping
-  // out of rAF between touch events forces an async UI->JS->Choreographer round-trip
-  // that misses the 8.33 ms 120 Hz VSync window and caps active gestures at 40-60 FPS.
+  // Keep rAF continuously armed on every VSync while touch input is actively moving
+  // (within 50 ms of the last touchMove) so gestures stay locked to 120 Hz without
+  // spinning empty frames into Android's BLAST BufferQueue when a finger pauses.
+  const activeTouch = (state.pinch !== null || (state.drag !== null && state.drag.moved))
+    && (now - lastInputAt < 50);
   if (
     state.animation
     || state.fling
-    || state.pinch
-    || (state.drag !== null && state.drag.moved)
+    || activeTouch
+    || fadeAlive
+    || hasPendingTierUpgrades()
     || frameSignal().ringAlive
     || tilesHeldBack()
   ) {
     keepFrameAlive();
   } else {
-    // Going idle: reset lastFrame so the pause before the next gesture is not
-    // counted as a late frame when the loop wakes up.
+    // Going idle: reset lastFrame and velocity, and schedule delayed LRU sweep (400 ms).
     state.lastFrame = 0;
+    zoomVelocity = 0;
+    scheduleIdleSweep();
   }
 }
 
@@ -569,6 +738,7 @@ export const velocityTracker = {
 
 function touchStart(e: GestureResponderEvent): void {
   if (!state.ready) return;
+  cancelIdleSweep();
   if (!state.originKnown) measureViewport();
   stopDemo();
   markInteracted();
@@ -599,14 +769,21 @@ function touchMove(e: GestureResponderEvent): void {
   if (!state.ready) return;
   pushPointers(e);
   const now = performance.now();
+  lastInputAt = now;
   if (state.pinch && state.pointers.size >= 2) {
     const ratio = Math.log2(Math.max(8, distancePoints()) / Math.max(8, state.pinch.distance));
     const c = centerPoints();
     pendingPinchZ = state.pinch.z - ratio * 1.35;
     pendingPinchX = c.x;
     pendingPinchY = c.y;
-    hasPendingPinch = true;
-    requestFrame();
+    if (now - lastTouchCommitAt >= TOUCH_COMMIT_COALESCE_MS) {
+      hasPendingPinch = false;
+      applyZoom(pendingPinchZ, { x: pendingPinchX, y: pendingPinchY });
+      commitTouchSameVsync(now, "pinching");
+    } else {
+      hasPendingPinch = true;
+      requestFrame();
+    }
     return;
   }
   const drag = state.drag;
@@ -626,7 +803,7 @@ function touchMove(e: GestureResponderEvent): void {
   historyRecord(now, point.y);
   drag.y = point.y;
   drag.time = now;
-  requestFrame();
+  commitTouchSameVsync(now, "scrolling");
 }
 
 function onTap(point: Point): void {
@@ -854,28 +1031,11 @@ function measureViewport(): void {
 
 let started = false;
 
-/** Refreshes the probe four times a second, whether or not the grid is moving: the
- * frame loop only runs while something is animating, and a probe that froze with it
- * would hide the very stall it exists to show. */
-function startProbe(): void {
-  if (perfTimer) return;
-  perfTimer = setInterval(() => {
-    perfSignal.set({
-      fps: cadenceFps,
-      js: frameCost,
-      late: cadenceLate,
-      lateCount: cadenceLateCount,
-      hz: 1000 / cadencePeriod,
-      tiles: liveTiles,
-    });
-  }, 250);
-}
-
 /** Loads the photographs once and lays the grid at its first, 3-column level. */
 function start(): void {
   if (started) return;
   started = true;
-  startProbe();
+  setOnTierReadyListener(() => requestFrame());
   loadPhotos().then(() => {
     state.ready = true;
     state.scroll = layout(216, 1, state.W, state.pads).y;
