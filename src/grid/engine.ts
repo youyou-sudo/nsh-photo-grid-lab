@@ -49,6 +49,18 @@ export const readySignal = signal(false);
 export const playingSignal = signal(false);
 export const hintSignal = signal(true);
 export const announceSignal = signal("");
+/** The JavaScript side of the last frame, in milliseconds: everything tick() does,
+ * from the physics to the views' new geometry. What it leaves of the refresh is
+ * what the platform has for drawing. */
+export const frameCostSignal = signal(0);
+/** The measured cadence, for the hosts that have no performance monitor (Android,
+ * among them): rAF arrivals a second, their mean gap, and the share of gaps over
+ * half a 120 Hz refresh, which is a frame that missed its budget. */
+export const cadenceSignal = signal({ fps: 0, gap: 0, late: 0, count: 0 });
+let cadenceStart = 0;
+let cadenceFrames = 0;
+let cadenceLate = 0;
+let cadenceGap = 0;
 
 /** The viewport's own view, to measure where its top left corner is. */
 let viewportRef: ViewRef | null = null;
@@ -108,6 +120,8 @@ function publish(now: number): void {
 
 function tick(now: number): void {
   state.raf = 0;
+  const started = performance.now();
+  state.lastGap = state.lastFrame ? now - state.lastFrame : 0;
   const dt = clamp((now - (state.lastFrame || now)) / 1000, 0.001, 0.033);
   state.lastFrame = now;
 
@@ -141,6 +155,30 @@ function tick(now: number): void {
   }
 
   publish(now);
+
+  // Smoothed, so the readout does not flicker between neighbouring frames.
+  frameCostSignal.update((last) => last + (performance.now() - started - last) * 0.08);
+
+  // The cadence, counted here: the arrival gap is what the display actually gave
+  // us, whatever the platform's own monitor would have said.
+  if (!cadenceStart) { cadenceStart = now; cadenceFrames = 0; cadenceLate = 0; }
+  if (state.lastGap > 0) {
+    cadenceGap += (state.lastGap - cadenceGap) * 0.08;
+    if (state.lastGap > 8.33) cadenceLate++;
+  }
+  cadenceFrames++;
+  const elapsed = now - cadenceStart;
+  if (elapsed >= 1000) {
+    cadenceSignal.set({
+      fps: (cadenceFrames * 1000) / elapsed,
+      gap: cadenceGap,
+      late: cadenceFrames ? cadenceLate / cadenceFrames : 0,
+      count: cadenceFrames,
+    });
+    cadenceStart = now;
+    cadenceFrames = 0;
+    cadenceLate = 0;
+  }
 
   if (state.animation || state.fling || frameSignal().ringAlive) requestFrame();
 }

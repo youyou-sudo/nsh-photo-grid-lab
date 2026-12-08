@@ -2,6 +2,7 @@
 
 import { platform, safeAreaInsets, Text, View } from "nsh";
 import { DateHud } from "./DateHud";
+import { FpsProbe } from "./FpsProbe";
 import { GestureHint } from "./GestureHint";
 import { Header } from "./Header";
 import { HomeIndicator } from "./HomeIndicator";
@@ -75,6 +76,7 @@ export function Surface() {
           <GestureHint bottom={bottomOffset(98, insets().bottom, 81)} />
           <ZoomDock bottom={bottomOffset(34, insets().bottom, 17)} />
           <HomeIndicator bottom={bottomOffset(11, insets().bottom, 0)} />
+          <FpsProbe />
           <LiveRegion />
         </View>
       </View>

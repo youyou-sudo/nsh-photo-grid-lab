@@ -35,13 +35,14 @@ test("level 1 is a tightly packed three-column mosaic", async () => {
   expect(frame.columns).toBe(3);
   expect(frame.focal).toBe(null);
 
-  // Spec 4.1: the container carries the scaled window origin, each tile its local
-  // offset, so screen x = (wx0*sx + tx) + (x - wx0)*sx = tx + x*sx.
+  // Spec 4.1: the clip box holds the window, the offset layer inside it carries the
+  // scroll, and each tile its absolute plane coordinate, so
+  // screen x = (-mx*sx) + (tx + mx*sx) + x*sx = tx + x*sx.
   for (let i = 0; i < plane.tiles.length; i++) {
     const tile = plane.tiles[i];
     const rect = frame.rects[i];
-    expect(Math.abs(plane.left + tile.left * plane.sx - rect.x)).toBeLessThan(1e-6);
-    expect(Math.abs(plane.top + tile.top * plane.sy - rect.y)).toBeLessThan(1e-6);
+    expect(Math.abs(plane.left + plane.offsetX + tile.left * plane.sx - rect.x)).toBeLessThan(1e-6);
+    expect(Math.abs(plane.top + plane.offsetY + tile.top * plane.sy - rect.y)).toBeLessThan(1e-6);
     // Square tiles on the pitch grid (spec 4.3).
     expect(Math.abs(rect.w - size)).toBeLessThan(1e-6);
     expect(Math.abs(rect.h - size)).toBeLessThan(1e-6);
@@ -104,24 +105,28 @@ test("the anchored crossfade pins both mosaics to the same photograph", async ()
     const ty = focal.y - box.y * plane.sy;
     const wx0 = (0 - tx) / plane.sx - mx;
     const wy0 = (0 - ty) / plane.sy - my;
-    expect(Math.abs(plane.left - (wx0 * plane.sx + tx))).toBeLessThan(1e-6);
-    expect(Math.abs(plane.top - (wy0 * plane.sy + ty))).toBeLessThan(1e-6);
+    // The clipping box holds the window, not the window's origin: it is the same box
+    // at every scroll distance. The offset layer inside it carries the scroll.
+    expect(Math.abs(plane.left - (-mx * plane.sx))).toBeLessThan(1e-6);
+    expect(Math.abs(plane.top - (-my * plane.sy))).toBeLessThan(1e-6);
+    expect(Math.abs(plane.offsetX - (tx + mx * plane.sx))).toBeLessThan(1e-6);
+    expect(Math.abs(plane.offsetY - (ty + my * plane.sy))).toBeLessThan(1e-6);
 
     // The tile for the anchor lands exactly on the focal rect.
     const wanted = plane.tiles.find(
-      (t) => t.index === 40 && Math.abs(t.left - (box.x - wx0)) < 1e-6,
+      (t) => t.index === 40 && Math.abs(t.left - box.x) < 1e-6,
     );
     expect(wanted).not.toBe(undefined);
-    expect(Math.abs(plane.left + wanted!.left * plane.sx - focal.x)).toBeLessThan(1e-6);
-    expect(Math.abs(plane.top + wanted!.top * plane.sy - focal.y)).toBeLessThan(1e-6);
+    expect(Math.abs(plane.left + plane.offsetX + wanted!.left * plane.sx - focal.x)).toBeLessThan(1e-6);
+    expect(Math.abs(plane.top + plane.offsetY + wanted!.top * plane.sy - focal.y)).toBeLessThan(1e-6);
     expect(Math.abs(wanted!.width * plane.sx - focal.w)).toBeLessThan(1e-6);
 
     // Every drawn tile obeys screen = plane origin + local * scale.
     for (let i = 0; i < plane.tiles.length; i++) {
       const t = plane.tiles[i];
       const r = frame.rects[rectOffset + i];
-      expect(Math.abs(plane.left + t.left * plane.sx - r.x)).toBeLessThan(1e-6);
-      expect(Math.abs(plane.top + t.top * plane.sy - r.y)).toBeLessThan(1e-6);
+      expect(Math.abs(plane.left + plane.offsetX + t.left * plane.sx - r.x)).toBeLessThan(1e-6);
+      expect(Math.abs(plane.top + plane.offsetY + t.top * plane.sy - r.y)).toBeLessThan(1e-6);
     }
     rectOffset += plane.tiles.length;
   }
@@ -131,6 +136,48 @@ test("the anchored crossfade pins both mosaics to the same photograph", async ()
   const planeB = frame.planes.find((pl) => pl.level === 2)!;
   expect(Math.abs(planeA.opacity - (1 - crossfade))).toBeLessThan(1e-6);
   expect(planeB.opacity).toBe(1);
+});
+
+test("scrolling moves the plane, never the tiles", async () => {
+  await loadPhotos();
+  const W = 440;
+  const H = 700;
+  const at = (scroll: number) => {
+    const s = ready(W, H, 2);
+    s.scroll = scroll;
+    return computeFrame(s, 0);
+  };
+  const before = at(2400);
+  const after = at(2401);
+
+  // The window slides under the tiles: their key, place and size are untouched,
+  // so no tile view is rewritten while the grid scrolls.
+  const kept = new Map(after.planes[0].tiles.map((t) => [t.key, t]));
+  let compared = 0;
+  for (const tile of before.planes[0].tiles) {
+    const next = kept.get(tile.key);
+    if (!next) continue;
+    compared++;
+    expect(next.left).toBe(tile.left);
+    expect(next.top).toBe(tile.top);
+    expect(next.width).toBe(tile.width);
+    expect(next.height).toBe(tile.height);
+    expect(next.index).toBe(tile.index);
+  }
+  expect(compared).toBeGreaterThan(20);
+
+  // What did move is the one offset layer, plus the clip box, which holds the
+  // same box at every scroll distance instead of growing with the list.
+  expect(after.planes[0].offsetY).toBe(before.planes[0].offsetY - 1);
+  expect(after.planes[0].left).toBe(before.planes[0].left);
+  expect(after.planes[0].top).toBe(before.planes[0].top);
+  expect(after.planes[0].width).toBe(before.planes[0].width);
+  expect(after.planes[0].height).toBe(before.planes[0].height);
+
+  // The box stays the window plus its margins however far the list has scrolled.
+  const far = at(1e6);
+  expect(Math.abs(far.planes[0].width - (W + 2 * W * 0.1))).toBeLessThan(1e-6);
+  expect(Math.abs(far.planes[0].height - (H + 2 * H * 0.2))).toBeLessThan(1e-6);
 });
 
 test("the HUD dates records from 2026-10-08 backwards", async () => {
@@ -210,9 +257,9 @@ test("tiles keep a stable identity while the visible window slides", async () =>
       shared++;
       expect(old.key).toBe(tile.key);
       expect(old.index).toBe(tile.index);
-      const moved = Math.abs(old.left - tile.left) > 1e-9
-        || Math.abs(old.top - tile.top) > 1e-9;
-      expect(moved).toBe(true);
+      // The tile itself does not move: only the plane's offset layer does.
+      expect(tile.left).toBe(old.left);
+      expect(tile.top).toBe(old.top);
     }
   }
   expect(shared).toBeGreaterThan(0);

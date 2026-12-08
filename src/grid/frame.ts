@@ -9,20 +9,25 @@ export interface Tile {
   /** The identity of the cell, stable while the window slides under it. */
   key: string;
   index: number;
+  /** Absolute plane coordinates: they do not change while the window slides. */
   left: number;
   top: number;
   width: number;
   height: number;
 }
 
-/** One scaled, clipped mosaic. */
+/** One scaled, clipped mosaic, drawn as a clipping box around an offset layer. */
 export interface Plane {
   key: string;
   level: number;
+  /** The clipping box, in screen points: it never changes while the window slides. */
   left: number;
   top: number;
   width: number;
   height: number;
+  /** The offset of the scaled mosaic inside that box: the only part that scrolls. */
+  offsetX: number;
+  offsetY: number;
   sx: number;
   sy: number;
   opacity: number;
@@ -85,8 +90,18 @@ function makePlane(
   const wh = (y1 - y0) + 2 * my;
 
   const tiles: Tile[] = [];
-  // The key names the cell in the level's own coordinates, so a tile that stays
-  // in the window keeps its view: nothing per-frame (no left, top or size) is in it.
+  // The key names the cell in the level's own coordinates, and a tile's left/top are
+  // those same absolute coordinates (bx, by): neither changes while the window slides
+  // under it, so a tile that stays in the window keeps its view, its Image, and its
+  // geometry, and only the plane's offset moves.
+  //
+  // The box is the window, sized ww * sx by wh * sy, which is W + 2 * W * 0.1 by
+  // H + 2 * H * 0.2 at every scale: it does not grow with the scroll distance. The
+  // offset layer inside it carries the scroll, so the screen mapping still reads
+  //   screenX = plane.left + plane.offsetX + tile.left * sx
+  //           = (-mx * sx) + (tx + mx * sx) + bx * sx
+  //           = tx + bx * sx,
+  // exactly what a single layer with tile.left = bx - wx0 drew before.
   const push = (i: number, key: string, bx: number, by: number, bw: number, bh: number) => {
     const screenX = tx + bx * sx;
     const screenY = ty + by * sy;
@@ -94,7 +109,7 @@ function makePlane(
     const screenH = bh * sy;
     if (screenY + screenH < -2 || screenY > H + 2) return;
     if (screenX + screenW < -2 || screenX > W + 2) return;
-    tiles.push({ key, index: i, left: bx - wx0, top: by - wy0, width: bw, height: bh });
+    tiles.push({ key, index: i, left: bx, top: by, width: bw, height: bh });
     rects.push({ index: i, x: screenX, y: screenY, w: screenW, h: screenH });
   };
 
@@ -126,10 +141,12 @@ function makePlane(
   return {
     key: "plane-" + level,
     level,
-    left: wx0 * sx + tx,
-    top: wy0 * sy + ty,
-    width: ww,
-    height: wh,
+    left: -mx * sx,
+    top: -my * sy,
+    width: ww * sx,
+    height: wh * sy,
+    offsetX: tx + mx * sx,
+    offsetY: ty + my * sy,
     sx,
     sy,
     opacity: alpha,

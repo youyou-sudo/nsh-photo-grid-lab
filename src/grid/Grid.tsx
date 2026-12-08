@@ -8,30 +8,39 @@ import { frameSignal } from "./engine";
 import type { Focal, Plane, Ring, Tile } from "./frame";
 import { assets, photos, sizes } from "./photos";
 
-/** The drawImage crop (a source rect scaled to the tile), as an image box. */
+/** The crop point per record, as CSS object-position. It depends on nothing but the
+ * record, so it is built once: the grid asks for it on every tile, every frame. */
+const positions: string[] = [];
+
+function positionOf(index: number, photo: { cropX: number; cropY: number }): string {
+  const cached = positions[index];
+  if (cached !== undefined) return cached;
+  const value = (photo.cropX * 100).toFixed(2) + "% " + (photo.cropY * 100).toFixed(2) + "%";
+  positions[index] = value;
+  return value;
+}
+
+/** The tile's photograph, cropped to the tile by the image's own fit and position. */
 function cropStyle(index: number, w: number, h: number): ImageStyle {
   const photo = photos[index];
   const size = photo ? sizes[photo.source] : undefined;
   if (!photo || !size || !size.width || !size.height || w <= 0 || h <= 0) {
     return { position: "absolute", left: 0, top: 0, width: 0, height: 0 };
   }
-  const iw = size.width;
-  const ih = size.height;
-  const cropRatio = w / h;
-  let sw = iw;
-  let sh = ih;
-  if (iw / ih > cropRatio) sw = ih * cropRatio;
-  else sh = iw / cropRatio;
-  const sx0 = (iw - sw) * photo.cropX;
-  const sy0 = (ih - sh) * photo.cropY;
-  const k = w / sw;
+  // The image box is the tile itself. The old crop scaled the whole photograph into an
+  // over-sized box and pushed it out with negative offsets: width iw*k against a tile of
+  // area w*h, with k = w/sw, so the box covered about 1.5x the tile. Cover scales the
+  // photograph by that same factor (each takes the larger of the two ratios), and
+  // objectPosition keeps the same part of the leftover width and height that the source
+  // rect's cropX/cropY kept, so the picture drawn inside the tile is unchanged.
   return {
     position: "absolute",
-    left: -sx0 * k,
-    top: -sy0 * k,
-    width: iw * k,
-    height: ih * k,
-    objectFit: "fill",
+    left: 0,
+    top: 0,
+    width: w,
+    height: h,
+    objectFit: "cover",
+    objectPosition: positionOf(index, photo),
   };
 }
 
@@ -55,7 +64,6 @@ function TileView(props: { tile: Tile }) {
     >
       <Image
         src={srcFor(props.tile.index)}
-        placeholder={srcFor(props.tile.index)}
         fadeDuration={0}
         style={cropStyle(props.tile.index, props.tile.width, props.tile.height)}
       />
@@ -63,7 +71,9 @@ function TileView(props: { tile: Tile }) {
   );
 }
 
-/** One zoom level, scaled and clipped as a single container. */
+/** One zoom level: a clipping box that never moves, and the scaled, offset mosaic
+ * inside it. Only the inner view's left/top change as the grid scrolls; the tiles
+ * keep their absolute coordinates, so no tile view is rewritten while it scrolls. */
 function PlaneView(props: { plane: Plane }) {
   return (
     <View
@@ -74,14 +84,24 @@ function PlaneView(props: { plane: Plane }) {
         width: props.plane.width,
         height: props.plane.height,
         overflow: "hidden",
-        transformOrigin: "0 0",
-        transform: [{ scaleX: props.plane.sx }, { scaleY: props.plane.sy }],
         opacity: props.plane.opacity,
       }}
     >
-      <Each of={props.plane.tiles} key={(tile: Tile) => tile.key}>
-        {(tile: () => Tile) => <TileView tile={tile()} />}
-      </Each>
+      <View
+        style={{
+          position: "absolute",
+          left: props.plane.offsetX,
+          top: props.plane.offsetY,
+          width: props.plane.width / props.plane.sx,
+          height: props.plane.height / props.plane.sy,
+          transformOrigin: "0 0",
+          transform: [{ scaleX: props.plane.sx }, { scaleY: props.plane.sy }],
+        }}
+      >
+        <Each of={props.plane.tiles} key={(tile: Tile) => tile.key}>
+          {(tile: () => Tile) => <TileView tile={tile()} />}
+        </Each>
+      </View>
     </View>
   );
 }
@@ -101,7 +121,6 @@ function FocalView(props: { focal: Focal }) {
     >
       <Image
         src={srcFor(props.focal.index)}
-        placeholder={srcFor(props.focal.index)}
         fadeDuration={0}
         style={cropStyle(props.focal.index, props.focal.w, props.focal.h)}
       />

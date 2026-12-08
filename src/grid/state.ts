@@ -74,6 +74,8 @@ export interface GridState {
   wheelTimer: number;
   raf: number;
   lastFrame: number;
+  /** Milliseconds since the previous frame arrived, 0 on the first. */
+  lastGap: number;
   /** The viewport's top left corner in the surface, from `measure()`. */
   originX: number;
   originY: number;
@@ -109,6 +111,7 @@ export function createState(): GridState {
     wheelTimer: 0,
     raf: 0,
     lastFrame: 0,
+    lastGap: 0,
     originX: 0,
     originY: 0,
     originPending: false,
