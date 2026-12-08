@@ -1,7 +1,7 @@
 // computeFrame(state): the immutable frame the views render. Pure: reads the state, writes nothing.
 
 import { COUNT, LEVELS, clamp, gapFor, mod } from "./constants";
-import { Z_EPS, geometry, layout, lowerBound } from "./layout";
+import { Z_EPS, geometry, layout, lowerBound, one } from "./layout";
 import type { GridState, Rect } from "./state";
 
 /** One tile, in its plane's own coordinates. */
@@ -128,6 +128,24 @@ export function tilesHeldBack(): boolean {
   return held > 0;
 }
 
+/** Keeps a plane's horizontal extent bounded by the viewport [0, W]:
+ * - wider planes (sx >= 1) must cover [0, W] with no side gaps (tx <= 0, tx + W*sx >= W)
+ * - narrower planes (sx < 1) must stay inside [0, W] without spilling off-screen */
+function clampPlaneX(tx: number, W: number, sx: number): number {
+  const pw = W * sx;
+  return pw >= W ? clamp(tx, W - pw, 0) : clamp(tx, 0, W - pw);
+}
+
+/** Keeps a plane's vertical extent pinned to the top/bottom edges during pinch:
+ * - taller planes (ph >= H) cover [0, H] with no top/bottom gap (ty <= 0, ty + ph >= H)
+ * - shorter planes (ph < H) stay pinned to the top edge (ty = 0) */
+function clampPlaneY(
+  ty: number, H: number, level: number, W: number, pads: readonly number[], sy: number,
+): number {
+  const ph = one(W, level, pads) * sy;
+  return ph >= H ? clamp(ty, H - ph, 0) : 0;
+}
+
 function makePlane(
   level: number, tx: number, ty: number, sx: number, sy: number, alpha: number,
   W: number, H: number, pads: readonly number[], rects: Rect[], keep: number,
@@ -194,12 +212,13 @@ function makePlane(
   } else {
     const keyPrefix = "L" + level + ":r";
     const pitch = (W + gap) / c;
-    const r0 = Math.floor(vy0 / pitch);
-    const r1 = Math.floor(vy1 / pitch);
-    const c0 = Math.floor(vx0 / pitch);
-    const c1 = Math.floor(vx1 / pitch);
-    const size = pitch - gap;
     const pad = pads[level];
+    const maxRow = Math.ceil((COUNT + pad) / c) - 1;
+    const r0 = Math.max(0, Math.floor(vy0 / pitch));
+    const r1 = Math.min(maxRow, Math.floor(vy1 / pitch));
+    const c0 = Math.max(0, Math.floor(vx0 / pitch));
+    const c1 = Math.min(c - 1, Math.floor(vx1 / pitch));
+    const size = pitch - gap;
     for (let row = r0; row <= r1; row++) {
       const by = row * pitch;
       const screenY = ty + by * sy;
@@ -283,20 +302,30 @@ export function computeFrame(state: GridState, now: number): Frame {
     const alphaA = 1 - crossfade > 0.999 ? 1 : 1 - crossfade;
 
     // Visible planes run first so they always get priority over the invisible pre-warm
-    // plane for the per-frame tile creation budget.
-    if (alphaA < 1) {
-      const f = layout(anchor.index, b, W, pads);
-      const sxB = p.w / f.w;
-      const syB = p.h / f.h;
-      const planeB = makePlane(b, fx - f.x * sxB, fy - f.y * syB, sxB, syB, 1, W, H, pads, rects, keep);
-      if (planeB) planes.push(planeB);
-    }
+    // plane for the per-frame tile creation budget. planeB (wider, sxB >= 1) always
+    // renders underneath while morphing so the shrinking planeA never exposes side gaps.
+    const f = layout(anchor.index, b, W, pads);
+    const sxB = p.w / f.w;
+    const syB = p.h / f.h;
+    const rawTxB = fx - f.x * sxB;
+    const rawTyB = fy - f.y * syB;
+    const txB = clampPlaneX(rawTxB, W, sxB);
+    const tyB = clampPlaneY(rawTyB, H, b, W, pads, syB);
+    const clampedB = Math.abs(txB - rawTxB) > 0.5 || Math.abs(tyB - rawTyB) > 0.5;
+    const planeB = makePlane(b, txB, tyB, sxB, syB, 1, W, H, pads, rects, keep);
+    if (planeB) planes.push(planeB);
 
+    let clampedA = false;
     if (alphaA >= 0.001) {
       const g = layout(anchor.index, a, W, pads);
       const sxA = p.w / g.w;
       const syA = p.h / g.h;
-      const planeA = makePlane(a, fx - g.x * sxA, fy - g.y * syA, sxA, syA, alphaA, W, H, pads, rects, keep);
+      const rawTxA = fx - g.x * sxA;
+      const rawTyA = fy - g.y * syA;
+      const txA = clampPlaneX(rawTxA, W, sxA);
+      const tyA = clampPlaneY(rawTyA, H, a, W, pads, syA);
+      clampedA = Math.abs(txA - rawTxA) > 0.5 || Math.abs(tyA - rawTyA) > 0.5;
+      const planeA = makePlane(a, txA, tyA, sxA, syA, alphaA, W, H, pads, rects, keep);
       if (planeA) planes.push(planeA);
     }
 
@@ -307,18 +336,24 @@ export function computeFrame(state: GridState, now: number): Frame {
       const h = layout(anchor.index, b + 1, W, pads);
       const sxW = p.w / h.w;
       const syW = p.h / h.h;
+      const txW = clampPlaneX(fx - h.x * sxW, W, sxW);
+      const tyW = clampPlaneY(fy - h.y * syW, H, b + 1, W, pads, syW);
       const warm = makePlane(
-        b + 1, fx - h.x * sxW, fy - h.y * syW, sxW, syW, 0, W, H, pads, rects, keep, WARM_TILES_PER_FRAME,
+        b + 1, txW, tyW, sxW, syW, 0, W, H, pads, rects, keep, WARM_TILES_PER_FRAME,
       );
       if (warm) planes.unshift(warm);
       rects.length = mark;
     }
 
-    focal = { index: anchor.index, x: fx, y: fy, w: p.w, h: p.h };
-    rects.push({ index: anchor.index, x: fx, y: fy, w: p.w, h: p.h });
+    // Only draw the opaque focal overlay when both visible planes agree on the anchor's
+    // screen rect; if an edge clamp shifted either plane, drawing focal would ghost.
+    if (!clampedA && !clampedB) {
+      focal = { index: anchor.index, x: fx, y: fy, w: p.w, h: p.h };
+      rects.push({ index: anchor.index, x: fx, y: fy, w: p.w, h: p.h });
+    }
   } else {
     const level = Math.round(z);
-    const plane = makePlane(level, panX, -scroll, 1, 1, 1, W, H, pads, rects, -1);
+    const plane = makePlane(level, 0, -scroll, 1, 1, 1, W, H, pads, rects, -1);
     if (plane) planes.push(plane);
   }
 
@@ -348,9 +383,10 @@ export function computeFrame(state: GridState, now: number): Frame {
   if (state.selection.index !== null && now - state.selection.time < 850) {
     const life = (now - state.selection.time) / 850;
     const p = geometry(state.selection.index, z, W, pads);
+    const ringPanX = (anchor && t > Z_EPS && t < 1 - Z_EPS) ? panX : 0;
     ring = {
       index: state.selection.index,
-      x: p.x + panX + 1,
+      x: p.x + ringPanX + 1,
       y: p.y - scroll + 1,
       w: p.w - 2,
       h: p.h - 2,

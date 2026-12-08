@@ -80,6 +80,8 @@ test("the anchored crossfade pins both mosaics to the same photograph", async ()
   const H = 700;
   const s = ready(W, H, 1.5);
   const point = { x: W * 0.5, y: H * 0.44 };
+  // Align level 2 (5 cols) so anchor 40 sits in the center column, matching beginZoom.
+  s.pads[2] = 2;
   s.anchor = { index: 40, u: 0.5, v: 0.5, point };
   const p = geometry(40, 1.5, W, s.pads);
   s.scroll = p.y + 0.5 * p.h - point.y;
@@ -358,11 +360,14 @@ test("pinch keeps plane container dimensions bit-identical and skips invisible c
   expect(nearDense.planes[0].level).toBe(4);
   expect(nearDense.planes[0].opacity).toBe(1);
 
-  // Near the start of a transition (t = 0.04), only planeA (level 3) is drawn at opacity 1.
+  // Near the start of a transition (t = 0.04), planeA (level 3) is opaque on top while
+  // planeB (level 4) sits underneath to cover the narrow side margins without wrapping tiles.
   const nearStart = frameAt(3.04);
-  expect(nearStart.planes.length).toBe(1);
-  expect(nearStart.planes[0].level).toBe(3);
+  expect(nearStart.planes.length).toBe(2);
+  expect(nearStart.planes[0].level).toBe(4);
   expect(nearStart.planes[0].opacity).toBe(1);
+  expect(nearStart.planes[1].level).toBe(3);
+  expect(nearStart.planes[1].opacity).toBe(1);
 
   // Across pinch scales, plane box dimensions stay bit-for-bit identical (no float jitter).
   const mid1 = frameAt(3.37);
@@ -374,4 +379,69 @@ test("pinch keeps plane container dimensions bit-identical and skips invisible c
 
   // Every bundled photo has a corresponding dense-level thumbnail.
   expect(thumbAssets.length).toBe(assets.length);
+});
+
+test("pinch clamps left, right, and top edges without duplicate wrapped tiles", async () => {
+  await loadPhotos();
+  const W = 412;
+  const H = 860;
+  const cases = [
+    // Near the top of the list (row 0 visible, scroll = 0), pinching on various columns.
+    { index: 0, scroll: 0, panX: 0, point: { x: 40, y: 60 } },
+    { index: 2, scroll: 0, panX: 250, point: { x: W - 40, y: 60 } },
+    { index: 10, scroll: 0, panX: -250, point: { x: W * 0.5, y: 200 } },
+    // Mid-list with extreme horizontal pan attempts.
+    { index: 200, scroll: null, panX: 400, point: { x: W * 0.5, y: H * 0.44 } },
+    { index: 200, scroll: null, panX: -400, point: { x: W * 0.5, y: H * 0.44 } },
+  ];
+
+  for (const c of cases) {
+    for (const z of [0.3, 0.7, 1.04, 1.5, 1.96, 2.5, 3.5]) {
+      const s = ready(W, H, z);
+      s.anchor = { index: c.index, u: 0.5, v: 0.5, point: c.point };
+      s.panX = c.panX;
+      const p = geometry(c.index, z, W, s.pads);
+      s.scroll = c.scroll ?? Math.max(0, Math.min(maxScroll(W, H, z, s.pads), p.y + 0.5 * p.h - c.point.y));
+      const frame = computeFrame(s, 0);
+
+      for (const pl of frame.planes) {
+        const cols = LEVELS[pl.level];
+        const gap = gapFor(cols);
+        const pitch = (W + gap) / cols;
+        const tx = pl.left + pl.offsetX;
+        const ty = pl.top + pl.offsetY;
+        const pw = W * pl.sx;
+
+        // Horizontal bounds: wider planes cover [0, W]; narrower planes stay inside [0, W].
+        if (pw >= W) {
+          expect(tx).toBeLessThanOrEqual(1e-5);
+          expect(tx + pw).toBeGreaterThanOrEqual(W - 1e-5);
+        } else {
+          expect(tx).toBeGreaterThanOrEqual(-1e-5);
+          expect(tx + pw).toBeLessThanOrEqual(W + 1e-5);
+        }
+
+        // Top edge never pulls down below y = 0 during pinch.
+        expect(ty).toBeLessThanOrEqual(1e-5);
+
+        // No wrapped columns and no duplicate photo indices within a plane.
+        const seen = new Set<number>();
+        for (const tile of pl.tiles) {
+          expect(seen.has(tile.index)).toBe(false);
+          seen.add(tile.index);
+          if (cols > 1) {
+            const col = Math.round(tile.left / pitch);
+            expect(col).toBeGreaterThanOrEqual(0);
+            expect(col).toBeLessThan(cols);
+          }
+        }
+      }
+    }
+  }
+
+  // At integer zoom levels, horizontal offset is always 0 regardless of panX.
+  const sInt = ready(W, H, 1);
+  sInt.panX = 180;
+  const fInt = computeFrame(sInt, 0);
+  expect(Math.abs(fInt.planes[0].left + fInt.planes[0].offsetX)).toBeLessThan(1e-6);
 });

@@ -4,7 +4,7 @@ import { batch, reduceMotion, signal } from "nsh";
 import type { GestureResponderEvent, KeyEvent, PinchEvent, ViewRef, WheelEvent } from "nsh";
 import { COUNT, LEVELS, clamp, gapFor, mix, mod } from "./constants";
 import { computeFrame, hitTest, tilesHeldBack, type Frame } from "./frame";
-import { geometry, layout, maxScroll, restsAtTop } from "./layout";
+import { Z_EPS, geometry, layout, maxScroll, restsAtTop } from "./layout";
 import { formatDate, loadPhotos, photos } from "./photos";
 import { createState, type GridState, type Point, type Rect } from "./state";
 import { strings, type Lang } from "../i18n";
@@ -347,6 +347,12 @@ function beginZoom(point: Point, kind: string): void {
     const c = LEVELS[level];
     if (c === 1) { state.pads[level] = 0; continue; }
     const pitch = (state.W + gapFor(c)) / c;
+    // Near the top of the list, keep row 0 full and flush with the top-left corner
+    // instead of introducing a pad that leaves empty leading cells in row 0.
+    if (Math.floor(anchor.index / c) * pitch <= point.y + pitch) {
+      state.pads[level] = 0;
+      continue;
+    }
     const size = pitch - gapFor(c);
     const col = clamp(Math.round((point.x - anchor.u * size) / pitch), 0, c - 1);
     state.pads[level] = mod(col - mod(anchor.index, c), c);
@@ -358,13 +364,35 @@ function beginZoom(point: Point, kind: string): void {
   requestFrame();
 }
 
+/** Bounds panX so planeB covers [0, W] and (when compatible) planeA stays inside [0, W]. */
+function clampPanX(rawPanX: number, anchorIndex: number, z: number, W: number, pads: readonly number[]): number {
+  const a = Math.floor(z);
+  const b = Math.min(a + 1, LEVELS.length - 1);
+  const t = z - a;
+  if (t <= Z_EPS || t >= 1 - Z_EPS || a === b) return 0;
+  const p = geometry(anchorIndex, z, W, pads);
+  const f = layout(anchorIndex, b, W, pads);
+  const sxB = p.w / f.w;
+  const loB = W - W * sxB + f.x * sxB - p.x;
+  const hiB = f.x * sxB - p.x;
+
+  const g = layout(anchorIndex, a, W, pads);
+  const sxA = p.w / g.w;
+  const loA = g.x * sxA - p.x;
+  const hiA = W - W * sxA + g.x * sxA - p.x;
+
+  const lo = Math.max(loA, loB);
+  const hi = Math.min(hiA, hiB);
+  return lo <= hi ? clamp(rawPanX, lo, hi) : clamp(rawPanX, loB, hiB);
+}
+
 function applyZoom(value: number, point?: Point): void {
   state.z = clamp(value, 0, 4);
   const at = point ?? state.anchor?.point;
   if (state.anchor && at) {
     state.anchor.point = at;
     const p = geometry(state.anchor.index, state.z, state.W, state.pads);
-    state.panX = at.x - p.x - state.anchor.u * p.w;
+    state.panX = clampPanX(at.x - p.x - state.anchor.u * p.w, state.anchor.index, state.z, state.W, state.pads);
     state.scroll = clamp(p.y + state.anchor.v * p.h - at.y, 0, maxScrollNow());
   }
   requestFrame();
