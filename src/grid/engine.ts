@@ -1,10 +1,10 @@
 // The one mutable engine: state machine, rAF loop, gestures, controls and the demo.
 
-import { batch, reduceMotion, signal } from "nsh";
+import { batch, createAnimatedValue, reduceMotion, signal } from "nsh";
 import type { GestureResponderEvent, KeyEvent, PinchEvent, ViewRef, WheelEvent } from "nsh";
 import { COUNT, LEVELS, clamp, gapFor, mix, mod } from "./constants";
 import { computeFrame, hitTest, tilesHeldBack, type Frame } from "./frame";
-import { Z_EPS, geometry, layout, maxScroll, restsAtTop } from "./layout";
+import { Z_EPS, geometry, layout, maxScroll, planeScale, restsAtTop } from "./layout";
 import { formatDate, loadPhotos, photos } from "./photos";
 import { createState, type GridState, type Point, type Rect } from "./state";
 import { strings, type Lang } from "../i18n";
@@ -74,9 +74,12 @@ export const hudSignal = signal<Hud>({
   canZoomIn: true,
   morphing: false,
 });
-/** The slider's continuous value, decoupled from hudSignal so Header and DateHud never
- * re-evaluate while the user pinches. */
+/** The slider's settled value, updated only when not actively pinching/animating so
+ * native Slider never triggers relayouts mid-pinch. */
 export const zoomValueSignal = signal<number>(3);
+/** Native compositor-driven slider fill scale (0..1), updated at 120 Hz with zero relayout. */
+export const zoomFillScale = createAnimatedValue(3 / 4);
+let lastZoomFill = 3 / 4;
 export const langSignal = signal<Lang>("zh");
 export const readySignal = signal(false);
 export const playingSignal = signal(false);
@@ -142,7 +145,22 @@ function maxScrollNow(z = state.z): number {
   return maxScroll(state.W, state.H, z, state.pads);
 }
 
+/** Whether state changed since the last publish (lets VSync stay armed during a still touch without re-publishing). */
+let frameDirty = true;
+/** Cached maxScroll for the active single-finger drag (z/W/H/pads never change mid-drag). */
+let dragMaxScroll = 0;
+/** Coalesced pinch move target, applied once per VSync inside tick() instead of at 240Hz. */
+let pendingPinchZ = 0;
+let pendingPinchX = 0;
+let pendingPinchY = 0;
+let hasPendingPinch = false;
+
 function requestFrame(): void {
+  frameDirty = true;
+  if (!state.raf) state.raf = requestAnimationFrame(tick);
+}
+
+function keepFrameAlive(): void {
   if (!state.raf) state.raf = requestAnimationFrame(tick);
 }
 
@@ -165,9 +183,10 @@ function publish(now: number): void {
   let tiles = 0;
   for (const plane of frame.planes) tiles += plane.tiles.length;
   liveTiles = tiles;
-  // The date only moves a few times a second, so its string is built once per change.
+  // The date pill is hidden (opacity: 0) while morphing, so freeze dateText during
+  // pinches to avoid invisible wrap_content text changes triggering Android requestLayout().
   const lang = langSignal();
-  if (frame.dateIndex !== dateIndex || lang !== dateLang) {
+  if ((!frame.morphing && frame.dateIndex !== dateIndex) || lang !== dateLang) {
     dateIndex = frame.dateIndex;
     dateLang = lang;
     dateText = formatDate(dateIndex, dateLang);
@@ -182,15 +201,18 @@ function publish(now: number): void {
     || previous.canZoomOut !== canZoomOut
     || previous.canZoomIn !== canZoomIn
     || previous.morphing !== frame.morphing;
-  // The slider's own position is the one value that changes on every frame of a
-  // pinch. Decoupling it into zoomValueSignal keeps Header and DateHud completely
-  // idle during pinches, while throttling slider writes to ~30 Hz during gestures.
+  // Update the slider fill bar on the compositor via AnimatedValue (zero relayout),
+  // and only push zoomValueSignal to the native <Slider> once the gesture/animation settles.
   const zoomValue = 4 - state.z;
+  const fill = zoomValue / 4;
+  if (Math.abs(fill - lastZoomFill) > 0.0002) {
+    lastZoomFill = fill;
+    zoomFillScale.set(fill);
+  }
   const busy = state.zoomSession !== null || state.animation !== null;
   const zoomMoved = Math.abs(zoomValueSignal() - zoomValue) > 0.0005;
-  const writeZoom = zoomMoved && (!busy || now - hudAt >= 33);
+  const writeZoom = zoomMoved && !busy;
   if (structural || writeZoom) {
-    if (writeZoom) hudAt = now;
     batch(() => {
       frameSignal.set(frame);
       if (structural) {
@@ -216,12 +238,18 @@ function tick(now: number): void {
   const dt = clamp((now - (state.lastFrame || now)) / 1000, 0.001, 0.033);
   state.lastFrame = now;
 
+  if (hasPendingPinch && state.pinch) {
+    hasPendingPinch = false;
+    applyZoom(pendingPinchZ, { x: pendingPinchX, y: pendingPinchY });
+  }
+
   if (state.animation) {
     const a = state.animation;
     const done = now - a.start >= a.duration;
     const p = done ? 1 : ease(clamp((now - a.start) / a.duration, 0, 1));
     applyZoom(done ? a.to : mix(a.from, a.to, p));
     state.panX *= 1 - p;
+    frameDirty = true;
     if (done) {
       state.animation = null;
       finishZoom();
@@ -230,6 +258,7 @@ function tick(now: number): void {
   }
 
   if (state.fling) {
+    frameDirty = true;
     const fling = state.fling;
     const bounds = maxScrollNow();
     const target = clamp(state.scroll, 0, bounds);
@@ -257,7 +286,10 @@ function tick(now: number): void {
     }
   }
 
-  publish(now);
+  if (frameDirty || frameSignal().ringAlive || tilesHeldBack()) {
+    frameDirty = false;
+    publish(now);
+  }
 
   // Smoothed, so the readout does not flicker between neighbouring frames.
   frameCost += (performance.now() - started - frameCost) * 0.08;
@@ -292,8 +324,18 @@ function tick(now: number): void {
     cadenceGapCount = 0;
   }
 
-  if (state.animation || state.fling || frameSignal().ringAlive || tilesHeldBack()) {
-    requestFrame();
+  // Keep rAF continuously armed on every VSync while dragging or pinching; dropping
+  // out of rAF between touch events forces an async UI->JS->Choreographer round-trip
+  // that misses the 8.33 ms 120 Hz VSync window and caps active gestures at 40-60 FPS.
+  if (
+    state.animation
+    || state.fling
+    || state.pinch
+    || (state.drag !== null && state.drag.moved)
+    || frameSignal().ringAlive
+    || tilesHeldBack()
+  ) {
+    keepFrameAlive();
   } else {
     // Going idle: reset lastFrame so the pause before the next gesture is not
     // counted as a late frame when the loop wakes up.
@@ -372,12 +414,12 @@ function clampPanX(rawPanX: number, anchorIndex: number, z: number, W: number, p
   if (t <= Z_EPS || t >= 1 - Z_EPS || a === b) return 0;
   const p = geometry(anchorIndex, z, W, pads);
   const f = layout(anchorIndex, b, W, pads);
-  const sxB = p.w / f.w;
+  const { sx: sxB } = planeScale(b, a, b, t, W, p, f);
   const loB = W - W * sxB + f.x * sxB - p.x;
   const hiB = f.x * sxB - p.x;
 
   const g = layout(anchorIndex, a, W, pads);
-  const sxA = p.w / g.w;
+  const { sx: sxA } = planeScale(a, a, b, t, W, p, g);
   const loA = g.x * sxA - p.x;
   const hiA = W - W * sxA + g.x * sxA - p.x;
 
@@ -553,6 +595,7 @@ function touchStart(e: GestureResponderEvent): void {
     // A new finger, a new window: the samples of the last drag say nothing about it.
     historyReset();
     historyRecord(now, point.y);
+    dragMaxScroll = maxScrollNow();
     state.drag = {
       x: point.x,
       y: point.y,
@@ -569,7 +612,12 @@ function touchMove(e: GestureResponderEvent): void {
   const now = performance.now();
   if (state.pinch && state.pointers.size >= 2) {
     const ratio = Math.log2(Math.max(8, distancePoints()) / Math.max(8, state.pinch.distance));
-    applyZoom(state.pinch.z - ratio * 1.35, centerPoints());
+    const c = centerPoints();
+    pendingPinchZ = state.pinch.z - ratio * 1.35;
+    pendingPinchX = c.x;
+    pendingPinchY = c.y;
+    hasPendingPinch = true;
+    requestFrame();
     return;
   }
   const drag = state.drag;
@@ -577,12 +625,14 @@ function touchMove(e: GestureResponderEvent): void {
   const point = localOf(e);
   const dy = drag.y - point.y;
   if (Math.abs(point.y - drag.y) > 2 || drag.moved) {
-    if (!drag.moved) stopAnimation(true);
+    if (!drag.moved) {
+      stopAnimation(true);
+      dragMaxScroll = maxScrollNow();
+    }
     drag.moved = true;
   }
   const next = state.scroll + dy;
-  const max = maxScrollNow();
-  state.scroll = next < 0 || next > max ? state.scroll + dy * 0.38 : next;
+  state.scroll = next < 0 || next > dragMaxScroll ? state.scroll + dy * 0.38 : next;
   // The tracker keeps the window; the release reads the speed off all of it.
   historyRecord(now, point.y);
   drag.y = point.y;
@@ -612,6 +662,10 @@ function touchEnd(e: GestureResponderEvent): void {
   for (const touch of e.changedTouches) state.pointers.delete(touch.identifier);
   if (state.pinch) {
     if (state.pointers.size < 2) {
+      if (hasPendingPinch) {
+        hasPendingPinch = false;
+        applyZoom(pendingPinchZ, { x: pendingPinchX, y: pendingPinchY });
+      }
       state.pinch = null;
       state.drag = null;
       settle();
@@ -639,6 +693,7 @@ function touchEnd(e: GestureResponderEvent): void {
 
 function touchCancel(e: GestureResponderEvent): void {
   for (const touch of e.changedTouches) state.pointers.delete(touch.identifier);
+  hasPendingPinch = false;
   state.pinch = null;
   state.drag = null;
   historyReset();

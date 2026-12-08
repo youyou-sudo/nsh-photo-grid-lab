@@ -3,7 +3,7 @@
 import { expect, open, test } from "nsh/test";
 import { computeFrame, type Frame, type Tile } from "./frame";
 import { createState, type GridState } from "./state";
-import { layout, maxScroll, geometry, restsAtTop } from "./layout";
+import { layout, maxScroll, geometry, pitchFor, restsAtTop } from "./layout";
 import { LEVELS, gapFor } from "./constants";
 import { loadPhotos, photos, prefix, formatDate, assets, thumbAssets } from "./photos";
 
@@ -100,13 +100,15 @@ test("the anchored crossfade pins both mosaics to the same photograph", async ()
   expect(Math.abs(focal.x - (p.x + s.panX))).toBeLessThan(1e-6);
   expect(Math.abs(focal.y - (p.y - s.scroll))).toBeLessThan(1e-6);
 
-  // Spec 4.4: the anchored record's own layout box scales onto the focal rect,
-  // and each plane's container origin is its scaled window origin.
+  // Spec 4.4: between square grid levels, planes scale by pitch ratio so every row and
+  // column stride aligns with zero drift across the viewport, and each plane's container
+  // origin is its scaled window origin.
+  const targetPitch = 0.5 * (pitchFor(1, W) + pitchFor(2, W));
   let rectOffset = 0;
   for (const plane of frame.planes) {
     const box = layout(40, plane.level, W, s.pads);
-    expect(Math.abs(box.w * plane.sx - focal.w)).toBeLessThan(1e-6);
-    expect(Math.abs(box.h * plane.sy - focal.h)).toBeLessThan(1e-6);
+    expect(Math.abs(pitchFor(plane.level, W) * plane.sx - targetPitch)).toBeLessThan(1e-6);
+    expect(Math.abs(pitchFor(plane.level, W) * plane.sy - targetPitch)).toBeLessThan(1e-6);
 
     const mx = (W * 0.1) / plane.sx;
     const my = (H * 0.2) / plane.sy;
@@ -121,14 +123,14 @@ test("the anchored crossfade pins both mosaics to the same photograph", async ()
     expect(Math.abs(plane.offsetX - (tx + mx * plane.sx))).toBeLessThan(1e-6);
     expect(Math.abs(plane.offsetY - (ty + my * plane.sy))).toBeLessThan(1e-6);
 
-    // The tile for the anchor lands exactly on the focal rect.
+    // The tile for the anchor lands at the focal origin and matches the scaled pitch.
     const wanted = plane.tiles.find(
       (t) => t.index === 40 && Math.abs(t.left - box.x) < 1e-6,
     );
     expect(wanted).not.toBe(undefined);
     expect(Math.abs(plane.left + plane.offsetX + wanted!.left * plane.sx - focal.x)).toBeLessThan(1e-6);
     expect(Math.abs(plane.top + plane.offsetY + wanted!.top * plane.sy - focal.y)).toBeLessThan(1e-6);
-    expect(Math.abs(wanted!.width * plane.sx - focal.w)).toBeLessThan(1e-6);
+    expect(Math.abs((wanted!.width + gapFor(LEVELS[plane.level])) * plane.sx - targetPitch)).toBeLessThan(1e-6);
 
     // The pre-warmed level contributes no rects, so it contributes no offset either.
     if (plane.opacity === 0) continue;
@@ -444,4 +446,73 @@ test("pinch clamps left, right, and top edges without duplicate wrapped tiles", 
   sInt.panX = 180;
   const fInt = computeFrame(sInt, 0);
   expect(Math.abs(fInt.planes[0].left + fInt.planes[0].offsetX)).toBeLessThan(1e-6);
+});
+
+test("zoom promotes planes immediately and keeps bottom layer opaque while only top layer fades", async () => {
+  await loadPhotos();
+  const W = 412;
+  const H = 860;
+  const point = { x: W * 0.5, y: H * 0.44 };
+
+  // At rest on an integer level, no hardware layer promotion is needed.
+  const idle = ready(W, H, 1);
+  const idleFrame = computeFrame(idle, 0);
+  expect(idleFrame.planes.length).toBe(1);
+  expect(idleFrame.planes[0].promoted).toBe(false);
+  expect(idleFrame.planes[0].opacity).toBe(1);
+
+  // At the instant zoom starts (before z moves off the integer), promotion activates immediately.
+  const start = ready(W, H, 1);
+  start.anchor = { index: 200, u: 0.5, v: 0.5, point };
+  start.zoomSession = { start: 1, kind: "gesture" };
+  const startFrame = computeFrame(start, 0);
+  expect(startFrame.planes.length).toBe(1);
+  expect(startFrame.planes[0].promoted).toBe(true);
+  expect(startFrame.planes[0].opacity).toBe(1);
+
+  // Across every fractional zoom step: all planes stay promoted, the bottom visible layer
+  // stays at opacity 1, and at most one layer (the top visible layer) is semi-transparent.
+  for (const z of [0.05, 0.25, 0.5, 0.75, 0.95, 1.3, 2.5, 3.5]) {
+    const s = ready(W, H, z);
+    s.anchor = { index: 200, u: 0.5, v: 0.5, point };
+    s.zoomSession = { start: Math.floor(z), kind: "gesture" };
+    const p = geometry(200, z, W, s.pads);
+    s.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s.pads), p.y + 0.5 * p.h - point.y));
+    const frame = computeFrame(s, 0);
+
+    for (const pl of frame.planes) {
+      expect(pl.promoted).toBe(true);
+    }
+    const visible = frame.planes.filter((pl) => pl.opacity > 0);
+    expect(visible.length).toBeGreaterThan(0);
+    // Bottom visible layer is always fully opaque.
+    expect(visible[0].opacity).toBe(1);
+    // At most one layer is semi-transparent (only the top layer).
+    const translucent = visible.filter((pl) => pl.opacity > 0 && pl.opacity < 1);
+    expect(translucent.length).toBeLessThanOrEqual(1);
+    if (translucent.length === 1) {
+      expect(translucent[0]).toBe(visible[visible.length - 1]);
+    }
+  }
+});
+
+test("9 <-> 13 crossfade keeps grid lines pitch-aligned across the entire viewport", async () => {
+  await loadPhotos();
+  const W = 412;
+  const H = 860;
+  const point = { x: W * 0.5, y: H * 0.44 };
+  const s = ready(W, H, 3.5);
+  s.anchor = { index: 200, u: 0.5, v: 0.5, point };
+  const p = geometry(200, 3.5, W, s.pads);
+  s.scroll = Math.max(0, Math.min(maxScroll(W, H, 3.5, s.pads), p.y + 0.5 * p.h - point.y));
+  const frame = computeFrame(s, 0);
+
+  const plane9 = frame.planes.find((pl) => pl.level === 3)!;
+  const plane13 = frame.planes.find((pl) => pl.level === 4)!;
+  expect(plane9).not.toBe(undefined);
+  expect(plane13).not.toBe(undefined);
+
+  const stride9 = pitchFor(3, W) * plane9.sx;
+  const stride13 = pitchFor(4, W) * plane13.sx;
+  expect(Math.abs(stride9 - stride13)).toBeLessThan(1e-6);
 });

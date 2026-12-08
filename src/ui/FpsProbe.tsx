@@ -20,7 +20,7 @@ function row(label: string, value: string) {
   return (
     <View style={{ flexDirection: "row", gap: 6 }}>
       <Text style={{ fontSize: 11, color: LABEL, width: 44 }}>{label}</Text>
-      <Text style={{ fontSize: 11, color: VALUE }}>{value}</Text>
+      <Text style={{ fontSize: 11, color: VALUE, width: 68 }}>{value}</Text>
     </View>
   );
 }

@@ -10,6 +10,37 @@ export interface Box {
   h: number;
 }
 
+/** The column/row stride (tile + gap) of a square grid level (`c > 1`). */
+export function pitchFor(level: number, W: number): number {
+  const c = LEVELS[level];
+  return (W + gapFor(c)) / c;
+}
+
+/**
+ * Scale factors for `level` during a crossfade between `a` and `b` at fraction `t`.
+ *
+ * Between two square grid levels (`a >= 1`), scaling by pitch ratio keeps every row
+ * and column stride identical across both planes (`pitchA * sxA === pitchB * sxB`),
+ * preventing cumulative multi-pixel grid-line drift (most visible at 9 <-> 13 columns).
+ * For level 0 (variable-ratio single column), scale matches the anchored tile box.
+ */
+export function planeScale(
+  level: number,
+  a: number,
+  b: number,
+  t: number,
+  W: number,
+  p: Box,
+  box: Box,
+): { sx: number; sy: number } {
+  if (a >= 1) {
+    const targetPitch = mix(pitchFor(a, W), pitchFor(b, W), t);
+    const s = targetPitch / pitchFor(level, W);
+    return { sx: s, sy: s };
+  }
+  return { sx: p.w / box.w, sy: p.h / box.h };
+}
+
 /** Where record `i` sits at `level`, in the level's own coordinates. */
 export function layout(i: number, level: number, W: number, pads: readonly number[]): Box {
   const c = LEVELS[level];

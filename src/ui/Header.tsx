@@ -122,7 +122,7 @@ export function Header() {
             {strings(langSignal()).count}
           </Text>
           <View style={{ width: 2, height: 2, borderRadius: 1, backgroundColor: "#aaaaaa" }} />
-          <Text style={{ fontSize: 13, color: MUTED, letterSpacing: 0.05 }}>
+          <Text style={{ fontSize: 13, color: MUTED, letterSpacing: 0.05, width: 100 }}>
             {strings(langSignal()).density(hudSignal().columns)}
           </Text>
         </View>

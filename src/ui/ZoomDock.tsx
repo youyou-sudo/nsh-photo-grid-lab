@@ -2,7 +2,7 @@
 
 import { Text, View } from "nsh";
 import { Slider } from "nsh/base";
-import { engine, hudSignal, langSignal, zoomValueSignal } from "../grid/engine";
+import { engine, hudSignal, langSignal, zoomFillScale, zoomValueSignal } from "../grid/engine";
 import { strings } from "../i18n";
 
 const ICON = "#33363c";
@@ -98,7 +98,7 @@ export function ZoomDock(props: { bottom: number }) {
                 borderRadius: 4,
                 backgroundColor: "#646c77",
                 transformOrigin: "0 50%",
-                transform: [{ scaleX: zoomValueSignal() / 4 }],
+                transform: [{ scaleX: zoomFillScale }],
               }}
             />
           </View>

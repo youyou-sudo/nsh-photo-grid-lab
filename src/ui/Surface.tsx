@@ -31,7 +31,6 @@ function Viewport() {
         engine.measureNow();
       }}
       onStartShouldSetResponder={() => true}
-      onMoveShouldSetResponder={() => true}
       onResponderGrant={() => true}
       onResponderTerminationRequest={() => false}
       onTouchStart={engine.touchStart}

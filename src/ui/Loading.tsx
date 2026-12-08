@@ -32,7 +32,7 @@ export function Loading() {
           borderWidth: 1.5,
           borderColor: "#dddddd",
           borderTopColor: "#777777",
-          animationName: "spin",
+          animationName: readySignal() ? "none" : "spin",
           animationDuration: "0.9s",
           animationTimingFunction: "linear",
           animationIterationCount: "infinite",

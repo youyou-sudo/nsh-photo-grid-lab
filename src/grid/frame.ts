@@ -1,7 +1,7 @@
 // computeFrame(state): the immutable frame the views render. Pure: reads the state, writes nothing.
 
 import { COUNT, LEVELS, clamp, gapFor, mod } from "./constants";
-import { Z_EPS, geometry, layout, lowerBound, one } from "./layout";
+import { Z_EPS, geometry, layout, lowerBound, one, planeScale } from "./layout";
 import type { GridState, Rect } from "./state";
 
 /** One tile, in its plane's own coordinates. */
@@ -31,6 +31,10 @@ export interface Plane {
   sx: number;
   sy: number;
   opacity: number;
+  /** Whether this plane's outer container is promoted to an independent hardware
+   * compositing layer (set immediately when a zoom starts so offscreen caches are
+   * not repeatedly created/destroyed across frames). */
+  promoted: boolean;
   tiles: Tile[];
 }
 
@@ -113,7 +117,8 @@ function tileFor(
  * pre-warmed invisible planes at 8/frame keeps every frame well inside budget.
  */
 const NEW_TILES_PER_FRAME = 24;
-const WARM_TILES_PER_FRAME = 8;
+const MORPH_TILES_PER_FRAME = 12;
+const WARM_TILES_PER_FRAME = 4;
 /** The keys each level drew last frame, and the viewport they were drawn for. */
 const drawn = new Map<number, Set<string>>();
 let drawnW = 0;
@@ -147,7 +152,7 @@ function clampPlaneY(
 }
 
 function makePlane(
-  level: number, tx: number, ty: number, sx: number, sy: number, alpha: number,
+  level: number, tx: number, ty: number, sx: number, sy: number, alpha: number, promoted: boolean,
   W: number, H: number, pads: readonly number[], rects: Rect[], keep: number,
   budgetLimit: number = NEW_TILES_PER_FRAME,
 ): Plane | null {
@@ -247,6 +252,7 @@ function makePlane(
     sx,
     sy,
     opacity: alpha,
+    promoted,
     tiles,
   };
 }
@@ -289,8 +295,11 @@ export function computeFrame(state: GridState, now: number): Frame {
   const a = Math.floor(z);
   const b = Math.min(a + 1, 4);
   const t = z - a;
+  const zooming = state.zoomSession !== null || state.animation !== null;
+  const morphing = Boolean(anchor && t > Z_EPS && t < 1 - Z_EPS);
+  const promoteLayers = zooming || morphing;
 
-  if (anchor && t > Z_EPS && t < 1 - Z_EPS) {
+  if (anchor && morphing) {
     const p = geometry(anchor.index, z, W, pads);
     const fx = p.x + panX;
     const fy = p.y - scroll;
@@ -303,29 +312,28 @@ export function computeFrame(state: GridState, now: number): Frame {
 
     // Visible planes run first so they always get priority over the invisible pre-warm
     // plane for the per-frame tile creation budget. planeB (wider, sxB >= 1) always
-    // renders underneath while morphing so the shrinking planeA never exposes side gaps.
+    // renders underneath at opacity 1 while morphing so only the top layer (planeA)
+    // fades 0 <-> 1, halving offscreen compositing and blending bandwidth.
     const f = layout(anchor.index, b, W, pads);
-    const sxB = p.w / f.w;
-    const syB = p.h / f.h;
+    const { sx: sxB, sy: syB } = planeScale(b, a, b, t, W, p, f);
     const rawTxB = fx - f.x * sxB;
     const rawTyB = fy - f.y * syB;
     const txB = clampPlaneX(rawTxB, W, sxB);
     const tyB = clampPlaneY(rawTyB, H, b, W, pads, syB);
     const clampedB = Math.abs(txB - rawTxB) > 0.5 || Math.abs(tyB - rawTyB) > 0.5;
-    const planeB = makePlane(b, txB, tyB, sxB, syB, 1, W, H, pads, rects, keep);
+    const planeB = makePlane(b, txB, tyB, sxB, syB, 1, promoteLayers, W, H, pads, rects, keep, MORPH_TILES_PER_FRAME);
     if (planeB) planes.push(planeB);
 
     let clampedA = false;
     if (alphaA >= 0.001) {
       const g = layout(anchor.index, a, W, pads);
-      const sxA = p.w / g.w;
-      const syA = p.h / g.h;
+      const { sx: sxA, sy: syA } = planeScale(a, a, b, t, W, p, g);
       const rawTxA = fx - g.x * sxA;
       const rawTyA = fy - g.y * syA;
       const txA = clampPlaneX(rawTxA, W, sxA);
       const tyA = clampPlaneY(rawTyA, H, a, W, pads, syA);
       clampedA = Math.abs(txA - rawTxA) > 0.5 || Math.abs(tyA - rawTyA) > 0.5;
-      const planeA = makePlane(a, txA, tyA, sxA, syA, alphaA, W, H, pads, rects, keep);
+      const planeA = makePlane(a, txA, tyA, sxA, syA, alphaA, promoteLayers, W, H, pads, rects, keep, MORPH_TILES_PER_FRAME);
       if (planeA) planes.push(planeA);
     }
 
@@ -334,12 +342,11 @@ export function computeFrame(state: GridState, now: number): Frame {
     if (b < LEVELS.length - 1 && t >= 0.45) {
       const mark = rects.length;
       const h = layout(anchor.index, b + 1, W, pads);
-      const sxW = p.w / h.w;
-      const syW = p.h / h.h;
+      const { sx: sxW, sy: syW } = planeScale(b + 1, a, b, t, W, p, h);
       const txW = clampPlaneX(fx - h.x * sxW, W, sxW);
       const tyW = clampPlaneY(fy - h.y * syW, H, b + 1, W, pads, syW);
       const warm = makePlane(
-        b + 1, txW, tyW, sxW, syW, 0, W, H, pads, rects, keep, WARM_TILES_PER_FRAME,
+        b + 1, txW, tyW, sxW, syW, 0, promoteLayers, W, H, pads, rects, keep, WARM_TILES_PER_FRAME,
       );
       if (warm) planes.unshift(warm);
       rects.length = mark;
@@ -353,7 +360,7 @@ export function computeFrame(state: GridState, now: number): Frame {
     }
   } else {
     const level = Math.round(z);
-    const plane = makePlane(level, 0, -scroll, 1, 1, 1, W, H, pads, rects, -1);
+    const plane = makePlane(level, 0, -scroll, 1, 1, 1, promoteLayers, W, H, pads, rects, -1);
     if (plane) planes.push(plane);
   }
 
