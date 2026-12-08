@@ -3,7 +3,7 @@
 import { batch, reduceMotion, signal } from "nsh";
 import type { GestureResponderEvent, KeyEvent, PinchEvent, ViewRef, WheelEvent } from "nsh";
 import { COUNT, LEVELS, clamp, gapFor, mix, mod } from "./constants";
-import { computeFrame, hitTest, type Frame } from "./frame";
+import { computeFrame, hitTest, tilesHeldBack, type Frame } from "./frame";
 import { geometry, layout, maxScroll, restsAtTop } from "./layout";
 import { formatDate, loadPhotos, photos } from "./photos";
 import { createState, type GridState, type Point, type Rect } from "./state";
@@ -57,7 +57,6 @@ const EMPTY_FRAME: Frame = {
 export interface Hud {
   dateText: string;
   columns: number;
-  zoomValue: number;
   canZoomOut: boolean;
   canZoomIn: boolean;
   morphing: boolean;
@@ -67,15 +66,17 @@ const state: GridState = createState();
 
 /** The immutable frame the grid views render. */
 export const frameSignal = signal<Frame>(EMPTY_FRAME);
-/** The small values the chrome around the grid reads. */
+/** The structural values the chrome around the grid reads (changes only on date/level/morph). */
 export const hudSignal = signal<Hud>({
   dateText: formatDate(0, "zh"),
   columns: 3,
-  zoomValue: 3,
   canZoomOut: true,
   canZoomIn: true,
   morphing: false,
 });
+/** The slider's continuous value, decoupled from hudSignal so Header and DateHud never
+ * re-evaluate while the user pinches. */
+export const zoomValueSignal = signal<number>(3);
 export const langSignal = signal<Lang>("zh");
 export const readySignal = signal(false);
 export const playingSignal = signal(false);
@@ -171,34 +172,37 @@ function publish(now: number): void {
     dateLang = lang;
     dateText = formatDate(dateIndex, dateLang);
   }
-  const hud: Hud = {
-    dateText,
-    columns: frame.columns,
-    zoomValue: 4 - state.z,
-    canZoomOut: state.z < 3.995,
-    canZoomIn: state.z > 0.005,
-    morphing: frame.morphing,
-  };
+  const canZoomOut = state.z < 3.995;
+  const canZoomIn = state.z > 0.005;
   const previous = hudSignal();
   // What the chrome cannot wait for: a new date, a new density, a button that
   // enables itself, the morph that hides the date pill.
-  const structural = previous.dateText !== hud.dateText
-    || previous.columns !== hud.columns
-    || previous.canZoomOut !== hud.canZoomOut
-    || previous.canZoomIn !== hud.canZoomIn
-    || previous.morphing !== hud.morphing;
+  const structural = previous.dateText !== dateText
+    || previous.columns !== frame.columns
+    || previous.canZoomOut !== canZoomOut
+    || previous.canZoomIn !== canZoomIn
+    || previous.morphing !== frame.morphing;
   // The slider's own position is the one value that changes on every frame of a
-  // pinch, and every write of it re-renders the dock, the date pill and the header.
-  // While a gesture or an animation runs it is written about thirty times a second,
-  // which is all the eye asks of a thumb; at rest it is written every frame, so the
-  // last frame of a gesture can never leave it behind.
+  // pinch. Decoupling it into zoomValueSignal keeps Header and DateHud completely
+  // idle during pinches, while throttling slider writes to ~30 Hz during gestures.
+  const zoomValue = 4 - state.z;
   const busy = state.zoomSession !== null || state.animation !== null;
-  const zoomMoved = Math.abs(previous.zoomValue - hud.zoomValue) > 0.0005;
-  if (structural || !busy || (zoomMoved && now - hudAt >= 33)) {
-    hudAt = now;
+  const zoomMoved = Math.abs(zoomValueSignal() - zoomValue) > 0.0005;
+  const writeZoom = zoomMoved && (!busy || now - hudAt >= 33);
+  if (structural || writeZoom) {
+    if (writeZoom) hudAt = now;
     batch(() => {
       frameSignal.set(frame);
-      hudSignal.set(hud);
+      if (structural) {
+        hudSignal.set({
+          dateText,
+          columns: frame.columns,
+          canZoomOut,
+          canZoomIn,
+          morphing: frame.morphing,
+        });
+      }
+      if (writeZoom) zoomValueSignal.set(zoomValue);
     });
   } else {
     frameSignal.set(frame);
@@ -288,7 +292,13 @@ function tick(now: number): void {
     cadenceGapCount = 0;
   }
 
-  if (state.animation || state.fling || frameSignal().ringAlive) requestFrame();
+  if (state.animation || state.fling || frameSignal().ringAlive || tilesHeldBack()) {
+    requestFrame();
+  } else {
+    // Going idle: reset lastFrame so the pause before the next gesture is not
+    // counted as a late frame when the loop wakes up.
+    state.lastFrame = 0;
+  }
 }
 
 function stopAnimation(normalize = false): void {
@@ -402,13 +412,17 @@ function stopDemo(): void {
 }
 
 function centerPoints(): Point {
-  const ps = [...state.pointers.values()];
-  return { x: (ps[0].x + ps[1].x) / 2, y: (ps[0].y + ps[1].y) / 2 };
+  const iter = state.pointers.values();
+  const a = iter.next().value!;
+  const b = iter.next().value!;
+  return { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
 }
 
 function distancePoints(): number {
-  const ps = [...state.pointers.values()];
-  return Math.hypot(ps[0].x - ps[1].x, ps[0].y - ps[1].y);
+  const iter = state.pointers.values();
+  const a = iter.next().value!;
+  const b = iter.next().value!;
+  return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
 function toLocal(point: { pageX: number; pageY: number }): Point {

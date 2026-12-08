@@ -105,9 +105,33 @@ function tileFor(
 }
 
 /** Build one plane from a level, the screen point and scale it is pinned at, and an opacity. */
+/**
+ * How many genuinely new tile views one frame may create.
+ *
+ * At 120 Hz (8.33 ms budget), creating 48+ native views in one frame stalls the
+ * mobile UI thread. Capping visible planes at 20/frame (2,400 tiles/sec) and
+ * pre-warmed invisible planes at 8/frame keeps every frame well inside budget.
+ */
+const NEW_TILES_PER_FRAME = 24;
+const WARM_TILES_PER_FRAME = 8;
+/** The keys each level drew last frame, and the viewport they were drawn for. */
+const drawn = new Map<number, Set<string>>();
+let drawnW = 0;
+let drawnH = 0;
+let created = 0;
+let held = 0;
+
+/** True while a frame ran out of its allowance and left tiles undrawn. The frame loop
+ * has to keep going until they are in: nothing else would ask for another frame, and a
+ * gesture that ended on a full backlog would leave holes in the mosaic for good. */
+export function tilesHeldBack(): boolean {
+  return held > 0;
+}
+
 function makePlane(
   level: number, tx: number, ty: number, sx: number, sy: number, alpha: number,
-  W: number, H: number, pads: readonly number[], rects: Rect[],
+  W: number, H: number, pads: readonly number[], rects: Rect[], keep: number,
+  budgetLimit: number = NEW_TILES_PER_FRAME,
 ): Plane | null {
   // A mosaic that has faded to nothing is not drawn. One asked for at zero opacity on
   // purpose is: that is how a level is mounted ahead of the zoom that needs it.
@@ -115,76 +139,92 @@ function makePlane(
   const c = LEVELS[level];
   const gap = gapFor(c);
 
-  // The visible window, in the level's own coordinates, with a margin around it.
-  const x0 = (0 - tx) / sx;
-  const x1 = (W - tx) / sx;
-  const y0 = (0 - ty) / sy;
-  const y1 = (H - ty) / sy;
-  const mx = (W * 0.1) / sx;
-  const my = (H * 0.2) / sy;
-  const wx0 = x0 - mx;
-  const wy0 = y0 - my;
-  const ww = (x1 - x0) + 2 * mx;
-  const wh = (y1 - y0) + 2 * my;
+  // Exact constant clipping box in screen points — computed directly from W/H instead
+  // of dividing and multiplying by sx/sy, avoiding IEEE-754 jitter that would trigger
+  // container relayout on every frame of a pinch.
+  const marginX = W * 0.1;
+  const marginY = H * 0.2;
+
+  // Tight visible window in the level's own coordinates (matching the [-2, W+2] screen cull)
+  // so we do not iterate or allocate keys for offscreen margin cells.
+  const vx0 = (-2 - tx) / sx;
+  const vx1 = (W + 2 - tx) / sx;
+  const vy0 = (-2 - ty) / sy;
+  const vy1 = (H + 2 - ty) / sy;
 
   const tiles: Tile[] = [];
-  // The key names the cell in the level's own coordinates, and a tile's left/top are
-  // those same absolute coordinates (bx, by): neither changes while the window slides
-  // under it, so a tile that stays in the window keeps its view, its Image, and its
-  // geometry, and only the plane's offset moves.
-  //
-  // The box is the window, sized ww * sx by wh * sy, which is W + 2 * W * 0.1 by
-  // H + 2 * H * 0.2 at every scale: it does not grow with the scroll distance. The
-  // offset layer inside it carries the scroll, so the screen mapping still reads
-  //   screenX = plane.left + plane.offsetX + tile.left * sx
-  //           = (-mx * sx) + (tx + mx * sx) + bx * sx
-  //           = tx + bx * sx,
-  // exactly what a single layer with tile.left = bx - wx0 drew before.
-  const push = (i: number, key: string, bx: number, by: number, bw: number, bh: number) => {
+  const drawnBefore = drawn.get(level);
+  const drawnNow = new Set<string>();
+  let localCreated = 0;
+
+  const tryPush = (
+    i: number, keyPrefix: string, row: number, col: number, isSingle: boolean,
+    bx: number, by: number, bw: number, bh: number,
+  ) => {
     const screenX = tx + bx * sx;
     const screenY = ty + by * sy;
     const screenW = bw * sx;
     const screenH = bh * sy;
     if (screenY + screenH < -2 || screenY > H + 2) return;
     if (screenX + screenW < -2 || screenX > W + 2) return;
+    const key = isSingle ? keyPrefix + i : keyPrefix + row + ":c" + col;
+    if (drawnBefore === undefined || !drawnBefore.has(key)) {
+      if (i !== keep && (created >= NEW_TILES_PER_FRAME || localCreated >= budgetLimit)) {
+        held++;
+        return;
+      }
+      created++;
+      localCreated++;
+    }
+    drawnNow.add(key);
     tiles.push(tileFor(key, i, bx, by, bw, bh));
     rects.push({ index: i, x: screenX, y: screenY, w: screenW, h: screenH });
   };
 
   if (c === 1) {
-    const start = lowerBound(wy0, W);
-    const end = lowerBound(wy0 + wh, W) + 2;
+    const keyPrefix = "L" + level + ":i";
+    const start = lowerBound(vy0, W);
+    const end = lowerBound(vy1, W) + 2;
     const first = Math.max(0, start);
     const last = Math.min(COUNT, end);
     for (let i = first; i < last; i++) {
       const p = layout(i, level, W, pads);
-      push(i, "L" + level + ":i" + i, p.x, p.y, p.w, p.h);
+      tryPush(i, keyPrefix, 0, 0, true, p.x, p.y, p.w, p.h);
     }
   } else {
+    const keyPrefix = "L" + level + ":r";
     const pitch = (W + gap) / c;
-    const r0 = Math.floor(wy0 / pitch);
-    const r1 = Math.floor((wy0 + wh) / pitch);
-    const c0 = Math.floor(wx0 / pitch);
-    const c1 = Math.floor((wx0 + ww) / pitch);
+    const r0 = Math.floor(vy0 / pitch);
+    const r1 = Math.floor(vy1 / pitch);
+    const c0 = Math.floor(vx0 / pitch);
+    const c1 = Math.floor(vx1 / pitch);
     const size = pitch - gap;
+    const pad = pads[level];
     for (let row = r0; row <= r1; row++) {
+      const by = row * pitch;
+      const screenY = ty + by * sy;
+      const screenH = size * sy;
+      if (screenY + screenH < -2 || screenY > H + 2) continue;
+      const rowBase = row * c - pad;
       for (let col = c0; col <= c1; col++) {
-        const i = row * c + col - pads[level];
+        const i = rowBase + col;
         if (i < 0 || i >= COUNT) continue;
-        push(i, "L" + level + ":r" + row + ":c" + col, col * pitch, row * pitch, size, size);
+        tryPush(i, keyPrefix, row, col, false, col * pitch, by, size, size);
       }
     }
   }
 
+  drawn.set(level, drawnNow);
+
   return {
     key: "plane-" + level,
     level,
-    left: -mx * sx,
-    top: -my * sy,
-    width: ww * sx,
-    height: wh * sy,
-    offsetX: tx + mx * sx,
-    offsetY: ty + my * sy,
+    left: -marginX,
+    top: -marginY,
+    width: W + 2 * marginX,
+    height: H + 2 * marginY,
+    offsetX: tx + marginX,
+    offsetY: ty + marginY,
     sx,
     sy,
     opacity: alpha,
@@ -214,6 +254,18 @@ export function computeFrame(state: GridState, now: number): Frame {
   const rects: Rect[] = [];
   const planes: Plane[] = [];
   let focal: Focal | null = null;
+  // The frame's allowance of new tile views, spent by whichever plane reaches it
+  // first. The anchored record is exempt: it is what the zoom is pinned to.
+  created = 0;
+  held = 0;
+  // A key names a cell, not a size: after the viewport changes the cells it lists are
+  // no longer the ones that are mounted, so the record starts over.
+  if (W !== drawnW || H !== drawnH) {
+    drawnW = W;
+    drawnH = H;
+    drawn.clear();
+  }
+  const keep = anchor ? anchor.index : -1;
 
   const a = Math.floor(z);
   const b = Math.min(a + 1, 4);
@@ -223,46 +275,65 @@ export function computeFrame(state: GridState, now: number): Frame {
     const p = geometry(anchor.index, z, W, pads);
     const fx = p.x + panX;
     const fy = p.y - scroll;
-    const crossfade = t * t * (3 - 2 * t);
+    // Remap the crossfade to [0.06, 0.94] (symmetric around 0.5): near either end of
+    // a level transition, only one opaque plane is drawn (no offscreen alpha pass and
+    // half the tile count, which is critical at 9 -> 13 columns).
+    const u = clamp((t - 0.06) / 0.88, 0, 1);
+    const crossfade = u * u * (3 - 2 * u);
+    const alphaA = 1 - crossfade > 0.999 ? 1 : 1 - crossfade;
 
-    // The level this zoom is heading for, mounted before it is needed. Left to itself
-    // a level appears in the one frame the zoom crosses into it, and on a phone that
-    // is two or three hundred tiles at once. Entering early it sits at the scale the
-    // anchor gives it, which is larger than the one it settles at, so it shows a few
-    // dozen tiles and grows into the rest over the whole crossfade. It is painted
-    // first, under both mosaics, and its rects are dropped: nothing invisible is
-    // hit-testable.
-    if (b < LEVELS.length - 1) {
+    // Visible planes run first so they always get priority over the invisible pre-warm
+    // plane for the per-frame tile creation budget.
+    if (alphaA < 1) {
+      const f = layout(anchor.index, b, W, pads);
+      const sxB = p.w / f.w;
+      const syB = p.h / f.h;
+      const planeB = makePlane(b, fx - f.x * sxB, fy - f.y * syB, sxB, syB, 1, W, H, pads, rects, keep);
+      if (planeB) planes.push(planeB);
+    }
+
+    if (alphaA >= 0.001) {
+      const g = layout(anchor.index, a, W, pads);
+      const sxA = p.w / g.w;
+      const syA = p.h / g.h;
+      const planeA = makePlane(a, fx - g.x * sxA, fy - g.y * syA, sxA, syA, alphaA, W, H, pads, rects, keep);
+      if (planeA) planes.push(planeA);
+    }
+
+    // Pre-mount the next denser level only once the zoom is past the midpoint, using
+    // only leftover tile budget (capped at WARM_TILES_PER_FRAME), painted underneath.
+    if (b < LEVELS.length - 1 && t >= 0.45) {
       const mark = rects.length;
       const h = layout(anchor.index, b + 1, W, pads);
       const sxW = p.w / h.w;
       const syW = p.h / h.h;
-      const warm = makePlane(b + 1, fx - h.x * sxW, fy - h.y * syW, sxW, syW, 0, W, H, pads, rects);
-      if (warm) planes.push(warm);
+      const warm = makePlane(
+        b + 1, fx - h.x * sxW, fy - h.y * syW, sxW, syW, 0, W, H, pads, rects, keep, WARM_TILES_PER_FRAME,
+      );
+      if (warm) planes.unshift(warm);
       rects.length = mark;
     }
-
-    const f = layout(anchor.index, b, W, pads);
-    const sxB = p.w / f.w;
-    const syB = p.h / f.h;
-    const planeB = makePlane(b, fx - f.x * sxB, fy - f.y * syB, sxB, syB, 1, W, H, pads, rects);
-    if (planeB) planes.push(planeB);
-
-    const g = layout(anchor.index, a, W, pads);
-    const sxA = p.w / g.w;
-    const syA = p.h / g.h;
-    // An opacity under one costs the mosaic an offscreen pass of its own, so the
-    // first frames of a crossfade, which are all but opaque, are drawn at one.
-    const alphaA = 1 - crossfade > 0.999 ? 1 : 1 - crossfade;
-    const planeA = makePlane(a, fx - g.x * sxA, fy - g.y * syA, sxA, syA, alphaA, W, H, pads, rects);
-    if (planeA) planes.push(planeA);
 
     focal = { index: anchor.index, x: fx, y: fy, w: p.w, h: p.h };
     rects.push({ index: anchor.index, x: fx, y: fy, w: p.w, h: p.h });
   } else {
     const level = Math.round(z);
-    const plane = makePlane(level, panX, -scroll, 1, 1, 1, W, H, pads, rects);
+    const plane = makePlane(level, panX, -scroll, 1, 1, 1, W, H, pads, rects, -1);
     if (plane) planes.push(plane);
+  }
+
+  // A level that is not in this frame's planes has been unmounted, so its record has
+  // to go with it: left behind, its tiles would look free the next time it appears and
+  // the whole mosaic would be rebuilt in one frame, which is what the allowance exists
+  // to prevent.
+  if (drawn.size) {
+    for (const level of drawn.keys()) {
+      let here = false;
+      for (const plane of planes) {
+        if (plane.level === level) { here = true; break; }
+      }
+      if (!here) drawn.delete(level);
+    }
   }
 
   // The date HUD reads the record nearest the middle of the visible area.

@@ -5,7 +5,7 @@ import { computeFrame, type Frame, type Tile } from "./frame";
 import { createState, type GridState } from "./state";
 import { layout, maxScroll, geometry, restsAtTop } from "./layout";
 import { LEVELS, gapFor } from "./constants";
-import { loadPhotos, photos, prefix, formatDate, assets } from "./photos";
+import { loadPhotos, photos, prefix, formatDate, assets, thumbAssets } from "./photos";
 
 function ready(W: number, H: number, z: number): GridState {
   const s = createState();
@@ -337,4 +337,41 @@ test("a pad leaves the top row ragged until the grid rests at the top", async ()
   expect(firstRow.length).toBe(LEVELS[3]);
   expect(firstRow[0].index).toBe(0);
   expect(Math.abs(firstRow[0].x)).toBeLessThan(1e-6);
+});
+
+test("pinch keeps plane container dimensions bit-identical and skips invisible crossfade tails", async () => {
+  await loadPhotos();
+  const W = 412;
+  const H = 860;
+  const point = { x: W * 0.5, y: H * 0.44 };
+  const frameAt = (z: number) => {
+    const s = ready(W, H, z);
+    s.anchor = { index: 200, u: 0.5, v: 0.5, point };
+    const p = geometry(200, z, W, s.pads);
+    s.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s.pads), p.y + 0.5 * p.h - point.y));
+    return computeFrame(s, 0);
+  };
+
+  // Near the dense 13-column edge (t = 0.96), only planeB (level 4) is drawn at opacity 1.
+  const nearDense = frameAt(3.96);
+  expect(nearDense.planes.length).toBe(1);
+  expect(nearDense.planes[0].level).toBe(4);
+  expect(nearDense.planes[0].opacity).toBe(1);
+
+  // Near the start of a transition (t = 0.04), only planeA (level 3) is drawn at opacity 1.
+  const nearStart = frameAt(3.04);
+  expect(nearStart.planes.length).toBe(1);
+  expect(nearStart.planes[0].level).toBe(3);
+  expect(nearStart.planes[0].opacity).toBe(1);
+
+  // Across pinch scales, plane box dimensions stay bit-for-bit identical (no float jitter).
+  const mid1 = frameAt(3.37);
+  const mid2 = frameAt(3.63);
+  expect(mid1.planes[0].left).toBe(mid2.planes[0].left);
+  expect(mid1.planes[0].top).toBe(mid2.planes[0].top);
+  expect(mid1.planes[0].width).toBe(mid2.planes[0].width);
+  expect(mid1.planes[0].height).toBe(mid2.planes[0].height);
+
+  // Every bundled photo has a corresponding dense-level thumbnail.
+  expect(thumbAssets.length).toBe(assets.length);
 });

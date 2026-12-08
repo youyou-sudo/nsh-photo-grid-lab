@@ -4,8 +4,13 @@
 // rebuilt on a frame. It is drawn opaque and dark on purpose: the first version was
 // paper-coloured at 10 pt over a paper-coloured photo wall, which is to say invisible
 // on the phones it was written for.
+//
+// Every signal is read where it is used, inside the style or the child that shows it,
+// as every other view in this app does. This one used to keep `readySignal()` in a
+// guard that returned null, and its numbers in a local: nothing about it was tracked,
+// so it was never woken again and never drew at all.
 
-import { Text, View, fpsEnabled, perfStats } from "nsh";
+import { Text, View } from "nsh";
 import { perfSignal, readySignal } from "../grid/engine";
 
 const LABEL = "#b9bcc4";
@@ -15,16 +20,13 @@ function row(label: string, value: string) {
   return (
     <View style={{ flexDirection: "row", gap: 6 }}>
       <Text style={{ fontSize: 11, color: LABEL, width: 44 }}>{label}</Text>
-      <Text style={{ fontSize: 11, color: VALUE, fontVariant: ["tabular-nums"] }}>{value}</Text>
+      <Text style={{ fontSize: 11, color: VALUE }}>{value}</Text>
     </View>
   );
 }
 
-/** The engine's own numbers, plus the platform's where it has a monitor. */
+/** The engine's own numbers, over the grid. */
 export function FpsProbe() {
-  if (!readySignal()) return null;
-  const p = perfSignal();
-  const stats = fpsEnabled() ? perfStats() : null;
   return (
     <View
       style={{
@@ -41,14 +43,14 @@ export function FpsProbe() {
         backgroundColor: "rgba(16,17,20,0.82)",
         pointerEvents: "none",
         gap: 1,
+        opacity: readySignal() ? 1 : 0,
       }}
     >
-      {row("fps", p.fps.toFixed(0))}
-      {row("js", p.js.toFixed(1) + " ms")}
-      {row("late", p.lateCount + " / " + (p.late * 100).toFixed(0) + "%")}
-      {row("tiles", String(p.tiles))}
-      {row("hz", p.hz.toFixed(0))}
-      {stats === null ? null : row("host", stats.fps.toFixed(0) + " fps")}
+      {row("fps", perfSignal().fps.toFixed(0))}
+      {row("js", perfSignal().js.toFixed(1) + " ms")}
+      {row("late", perfSignal().lateCount + " / " + (perfSignal().late * 100).toFixed(0) + "%")}
+      {row("tiles", String(perfSignal().tiles))}
+      {row("hz", perfSignal().hz.toFixed(0))}
     </View>
   );
 }

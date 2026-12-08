@@ -32,12 +32,50 @@ import photo29 from "../../assets/photos/photo-29.jpg";
 import photo30 from "../../assets/photos/photo-30.jpg";
 import photo31 from "../../assets/photos/photo-31.jpg";
 
+import thumb00 from "../../assets/photos/thumbs/photo-00.jpg";
+import thumb02 from "../../assets/photos/thumbs/photo-02.jpg";
+import thumb03 from "../../assets/photos/thumbs/photo-03.jpg";
+import thumb04 from "../../assets/photos/thumbs/photo-04.jpg";
+import thumb05 from "../../assets/photos/thumbs/photo-05.jpg";
+import thumb06 from "../../assets/photos/thumbs/photo-06.jpg";
+import thumb07 from "../../assets/photos/thumbs/photo-07.jpg";
+import thumb08 from "../../assets/photos/thumbs/photo-08.jpg";
+import thumb09 from "../../assets/photos/thumbs/photo-09.jpg";
+import thumb11 from "../../assets/photos/thumbs/photo-11.jpg";
+import thumb12 from "../../assets/photos/thumbs/photo-12.jpg";
+import thumb13 from "../../assets/photos/thumbs/photo-13.jpg";
+import thumb15 from "../../assets/photos/thumbs/photo-15.jpg";
+import thumb16 from "../../assets/photos/thumbs/photo-16.jpg";
+import thumb17 from "../../assets/photos/thumbs/photo-17.jpg";
+import thumb18 from "../../assets/photos/thumbs/photo-18.jpg";
+import thumb19 from "../../assets/photos/thumbs/photo-19.jpg";
+import thumb20 from "../../assets/photos/thumbs/photo-20.jpg";
+import thumb21 from "../../assets/photos/thumbs/photo-21.jpg";
+import thumb22 from "../../assets/photos/thumbs/photo-22.jpg";
+import thumb23 from "../../assets/photos/thumbs/photo-23.jpg";
+import thumb24 from "../../assets/photos/thumbs/photo-24.jpg";
+import thumb25 from "../../assets/photos/thumbs/photo-25.jpg";
+import thumb26 from "../../assets/photos/thumbs/photo-26.jpg";
+import thumb27 from "../../assets/photos/thumbs/photo-27.jpg";
+import thumb29 from "../../assets/photos/thumbs/photo-29.jpg";
+import thumb30 from "../../assets/photos/thumbs/photo-30.jpg";
+import thumb31 from "../../assets/photos/thumbs/photo-31.jpg";
+
 /** The bundled photographs, in the order the source's data has them. */
 export const assets: ImageAsset[] = [
   photo00, photo02, photo03, photo04, photo05, photo06, photo07, photo08, photo09,
   photo11, photo12, photo13, photo15, photo16, photo17, photo18, photo19, photo20,
   photo21, photo22, photo23, photo24, photo25, photo26, photo27, photo29, photo30,
   photo31,
+];
+
+/** Pre-downsampled 160px thumbnails for dense zoom levels (9 and 13 columns), cutting
+ * GPU texture memory and sampling bandwidth by ~16x where tiles are 30-45 dp wide. */
+export const thumbAssets: ImageAsset[] = [
+  thumb00, thumb02, thumb03, thumb04, thumb05, thumb06, thumb07, thumb08, thumb09,
+  thumb11, thumb12, thumb13, thumb15, thumb16, thumb17, thumb18, thumb19, thumb20,
+  thumb21, thumb22, thumb23, thumb24, thumb25, thumb26, thumb27, thumb29, thumb30,
+  thumb31,
 ];
 
 export interface Photo {
@@ -96,7 +134,10 @@ export function loadPhotos(): Promise<void> {
     for (let i = 0; i < COUNT; i++) prefix.push(prefix[i] + photos[i].ratio);
 
     // Warm the cache: every tile that mounts later has its bytes already decoded.
-    await Promise.all(assets.map((a) => Image.prefetch(a).catch(() => {})));
+    await Promise.all([
+      ...assets.map((a) => Image.prefetch(a).catch(() => {})),
+      ...thumbAssets.map((a) => Image.prefetch(a).catch(() => {})),
+    ]);
   })();
   return loadPromise;
 }
