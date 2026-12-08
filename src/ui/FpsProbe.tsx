@@ -42,7 +42,7 @@ export function FpsProbe() {
     >
       {row("rAF", cadence.fps.toFixed(1) + " fps")}
       {row("gap", cadence.gap.toFixed(2) + " ms")}
-      {row("late", (cadence.late * 100).toFixed(0) + "%")}
+      {row("late", (cadence.late * 100).toFixed(0) + "% of " + cadence.hz.toFixed(0) + " Hz")}
       {row("js", frameCostSignal().toFixed(2) + " ms")}
       {row("photos", String(photos.length))}
       {stats === null ? null : row("fps", stats.fps.toFixed(1) + " / " + (stats.refreshRate === null ? "?" : stats.refreshRate.toFixed(0)) + " Hz")}

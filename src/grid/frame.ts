@@ -68,6 +68,42 @@ export interface Frame {
   ringAlive: boolean;
 }
 
+/**
+ * One tile object per cell, for as long as the cell means the same thing.
+ *
+ * A tile's left/top/width/height are absolute plane coordinates: they follow the
+ * cell and the viewport width, never the scroll or the zoom. The values were
+ * already stable, but every frame built a new object to hold them, and `<Each>`
+ * keeps a row per key whose `item()` is a signal: a new object is a change, so
+ * each of the few hundred tiles re-rendered its view and rebuilt both of its
+ * style objects on every frame of a pinch. Handing back the same object leaves
+ * `item()` unchanged, and a tile that survives a frame costs one identity check
+ * instead of a re-render.
+ */
+const tileCache = new Map<string, Tile>();
+
+function tileFor(
+  key: string, index: number, left: number, top: number, width: number, height: number,
+): Tile {
+  const cached = tileCache.get(key);
+  if (
+    cached !== undefined
+    && cached.index === index
+    && cached.left === left
+    && cached.top === top
+    && cached.width === width
+    && cached.height === height
+  ) {
+    return cached;
+  }
+  // `index` follows the level's pad and the box follows the viewport width: both
+  // change what a cell draws without changing its key, so a stale entry is replaced
+  // rather than reused. Keys name cells, so the map is bounded by the grid itself.
+  const tile: Tile = { key, index, left, top, width, height };
+  tileCache.set(key, tile);
+  return tile;
+}
+
 /** Build one plane from a level, the screen point and scale it is pinned at, and an opacity. */
 function makePlane(
   level: number, tx: number, ty: number, sx: number, sy: number, alpha: number,
@@ -109,7 +145,7 @@ function makePlane(
     const screenH = bh * sy;
     if (screenY + screenH < -2 || screenY > H + 2) return;
     if (screenX + screenW < -2 || screenX > W + 2) return;
-    tiles.push({ key, index: i, left: bx, top: by, width: bw, height: bh });
+    tiles.push(tileFor(key, i, bx, by, bw, bh));
     rects.push({ index: i, x: screenX, y: screenY, w: screenW, h: screenH });
   };
 

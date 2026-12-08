@@ -9,6 +9,38 @@ import { formatDate, loadPhotos, photos } from "./photos";
 import { createState, type GridState, type Point, type Rect } from "./state";
 import { strings, type Lang } from "../i18n";
 
+/** How fast a coasting list slows down, per millisecond: the velocity is multiplied
+ * by this for every millisecond that passes. 0.998 is what UIScrollView's normal
+ * deceleration rate amounts to. Tunable: 0.990 stops in about a fifth of the
+ * distance, 0.999 keeps going for ten times as long. */
+export const DECELERATION_RATE = 0.998;
+const DECELERATION_LOG = Math.log(DECELERATION_RATE);
+/** A release slower than this was not a flick, and the list does not coast. */
+export const MIN_FLING_VELOCITY = 50;
+/** A release faster than this is a finger that outran the digitizer. */
+export const MAX_FLING_VELOCITY = 16000;
+/** The coast is over below this: the list stops and the velocity is dropped. */
+export const STOP_VELOCITY = 15;
+/** How far back a release looks for the finger's speed. */
+export const VELOCITY_WINDOW_MS = 80;
+/** A finger that has not moved for this long before it lifts is at rest. */
+export const STALE_RELEASE_MS = 50;
+/** Two events closer together than this are one event: their distance says nothing. */
+export const MIN_SAMPLE_GAP_MS = 2;
+
+/**
+ * How far a coasting list travels in one step, in dp.
+ *
+ * The velocity is v(t) = v0 · rate^t with t in milliseconds, so the distance over a
+ * step is the integral of that curve, v0 · (rate^dt − 1) / ln(rate). Taking v · dt
+ * instead would answer almost the same question, but not quite: it makes the
+ * distance depend on how long the step was, by about 2% between 60 Hz and 120 Hz.
+ * This form does not, so a flick travels the same distance on either display.
+ */
+export function coastDistance(v: number, dtMs: number, rate: number = DECELERATION_RATE): number {
+  return (v * (Math.pow(rate, dtMs) - 1)) / (Math.log(rate) * 1000);
+}
+
 const EMPTY_FRAME: Frame = {
   planes: [],
   focal: null,
@@ -54,13 +86,30 @@ export const announceSignal = signal("");
  * what the platform has for drawing. */
 export const frameCostSignal = signal(0);
 /** The measured cadence, for the hosts that have no performance monitor (Android,
- * among them): rAF arrivals a second, their mean gap, and the share of gaps over
- * half a 120 Hz refresh, which is a frame that missed its budget. */
-export const cadenceSignal = signal({ fps: 0, gap: 0, late: 0, count: 0 });
+ * among them): rAF arrivals a second, their mean gap, the share of gaps that missed
+ * the display's own budget, and the refresh rate that budget was taken from. */
+export const cadenceSignal = signal({ fps: 0, gap: 0, late: 0, hz: 60, count: 0 });
 let cadenceStart = 0;
 let cadenceFrames = 0;
-let cadenceLate = 0;
 let cadenceGap = 0;
+/** The window's rAF gaps, kept so "late" can be judged once the window ends: the
+ * display's period is not known until the shortest gap of the second has been seen. */
+const CADENCE_ROOM = 1024;
+const cadenceGaps = new Float64Array(CADENCE_ROOM);
+let cadenceGapCount = 0;
+/** The display's period in milliseconds. It falls at once when a shorter gap shows
+ * up and creeps back up slowly, so a run of dropped frames cannot talk it into
+ * calling itself slow. */
+let cadencePeriod = 16.7;
+/** The smoothed JavaScript cost of a frame, and when it was last published. */
+let frameCost = 0;
+let frameCostAt = 0;
+/** When the chrome around the grid last read its small values. */
+let hudAt = 0;
+/** The date the HUD shows, kept so it is not rebuilt on every frame. */
+let dateIndex = -1;
+let dateLang: Lang = "zh";
+let dateText = "";
 
 /** The viewport's own view, to measure where its top left corner is. */
 let viewportRef: ViewRef | null = null;
@@ -97,8 +146,15 @@ function publish(now: number): void {
   }
   const frame = computeFrame(state, now);
   state.rects = frame.rects;
+  // The date only moves a few times a second, so its string is built once per change.
+  const lang = langSignal();
+  if (frame.dateIndex !== dateIndex || lang !== dateLang) {
+    dateIndex = frame.dateIndex;
+    dateLang = lang;
+    dateText = formatDate(dateIndex, dateLang);
+  }
   const hud: Hud = {
-    dateText: formatDate(frame.dateIndex, langSignal()),
+    dateText,
     columns: frame.columns,
     zoomValue: 4 - state.z,
     canZoomOut: state.z < 3.995,
@@ -106,16 +162,29 @@ function publish(now: number): void {
     morphing: frame.morphing,
   };
   const previous = hudSignal();
-  const hudChanged = previous.dateText !== hud.dateText
+  // What the chrome cannot wait for: a new date, a new density, a button that
+  // enables itself, the morph that hides the date pill.
+  const structural = previous.dateText !== hud.dateText
     || previous.columns !== hud.columns
-    || Math.abs(previous.zoomValue - hud.zoomValue) > 0.0005
     || previous.canZoomOut !== hud.canZoomOut
     || previous.canZoomIn !== hud.canZoomIn
     || previous.morphing !== hud.morphing;
-  batch(() => {
+  // The slider's own position is the one value that changes on every frame of a
+  // pinch, and every write of it re-renders the dock, the date pill and the header.
+  // While a gesture or an animation runs it is written about thirty times a second,
+  // which is all the eye asks of a thumb; at rest it is written every frame, so the
+  // last frame of a gesture can never leave it behind.
+  const busy = state.zoomSession !== null || state.animation !== null;
+  const zoomMoved = Math.abs(previous.zoomValue - hud.zoomValue) > 0.0005;
+  if (structural || !busy || (zoomMoved && now - hudAt >= 33)) {
+    hudAt = now;
+    batch(() => {
+      frameSignal.set(frame);
+      hudSignal.set(hud);
+    });
+  } else {
     frameSignal.set(frame);
-    if (hudChanged) hudSignal.set(hud);
-  });
+  }
 }
 
 function tick(now: number): void {
@@ -143,41 +212,72 @@ function tick(now: number): void {
     const bounds = maxScrollNow();
     const target = clamp(state.scroll, 0, bounds);
     if (state.scroll < 0 || state.scroll > bounds) {
+      // Past an edge the overscroll spring takes over, exactly as it did before.
       fling.v += ((target - state.scroll) * 155 - fling.v * 23) * dt;
+      state.scroll += fling.v * dt;
+      if (Math.abs(fling.v) < 4 && Math.abs(state.scroll - target) < 0.5) {
+        state.scroll = target;
+        fling.v = 0;
+        state.fling = null;
+      }
     } else {
-      fling.v *= Math.exp(-5.2 * dt);
-    }
-    state.scroll += fling.v * dt;
-    if (Math.abs(fling.v) < 4 && Math.abs(state.scroll - target) < 0.5) {
-      state.scroll = target;
-      state.fling = null;
+      // The coast: the velocity falls by DECELERATION_RATE for every millisecond of
+      // the frame, and the step moves the list by the exact integral of that curve.
+      // Nothing here is per-frame, so a flick travels the same distance at 60 Hz and
+      // at 120 Hz.
+      const decay = Math.pow(DECELERATION_RATE, dt * 1000);
+      state.scroll += coastDistance(fling.v, dt * 1000);
+      fling.v *= decay;
+      if (Math.abs(fling.v) < STOP_VELOCITY) {
+        fling.v = 0;
+        state.fling = null;
+      }
     }
   }
 
   publish(now);
 
-  // Smoothed, so the readout does not flicker between neighbouring frames.
-  frameCostSignal.update((last) => last + (performance.now() - started - last) * 0.08);
+  // Smoothed, so the readout does not flicker between neighbouring frames, and
+  // published ten times a second: the probe shows two decimals, and a signal written
+  // on every frame re-rendered its rows on every frame, on the budget it measures.
+  frameCost += (performance.now() - started - frameCost) * 0.08;
+  if (now - frameCostAt >= 100) {
+    frameCostAt = now;
+    frameCostSignal.set(frameCost);
+  }
 
   // The cadence, counted here: the arrival gap is what the display actually gave
   // us, whatever the platform's own monitor would have said.
-  if (!cadenceStart) { cadenceStart = now; cadenceFrames = 0; cadenceLate = 0; }
+  if (!cadenceStart) { cadenceStart = now; cadenceFrames = 0; cadenceGapCount = 0; }
   if (state.lastGap > 0) {
     cadenceGap += (state.lastGap - cadenceGap) * 0.08;
-    if (state.lastGap > 8.33) cadenceLate++;
+    if (cadenceGapCount < CADENCE_ROOM) cadenceGaps[cadenceGapCount++] = state.lastGap;
   }
   cadenceFrames++;
   const elapsed = now - cadenceStart;
   if (elapsed >= 1000) {
+    // The display's own period is the shortest gap of the second: what a frame that
+    // made its budget looks like. A fixed 8.33 ms called every frame of a 60 Hz phone
+    // late, so the readout said nothing on the phones it was written for.
+    let shortest = Infinity;
+    for (let i = 0; i < cadenceGapCount; i++) {
+      if (cadenceGaps[i] < shortest) shortest = cadenceGaps[i];
+    }
+    if (cadenceGapCount) cadencePeriod = clamp(Math.min(shortest, cadencePeriod * 1.02), 4, 34);
+    let late = 0;
+    for (let i = 0; i < cadenceGapCount; i++) {
+      if (cadenceGaps[i] > cadencePeriod * 1.5) late++;
+    }
     cadenceSignal.set({
       fps: (cadenceFrames * 1000) / elapsed,
       gap: cadenceGap,
-      late: cadenceFrames ? cadenceLate / cadenceFrames : 0,
+      late: cadenceGapCount ? late / cadenceGapCount : 0,
+      hz: 1000 / cadencePeriod,
       count: cadenceFrames,
     });
     cadenceStart = now;
     cadenceFrames = 0;
-    cadenceLate = 0;
+    cadenceGapCount = 0;
   }
 
   if (state.animation || state.fling || frameSignal().ringAlive) requestFrame();
@@ -316,6 +416,76 @@ function pushPointers(e: GestureResponderEvent): void {
   for (const touch of e.changedTouches) state.pointers.set(touch.identifier, toLocal(touch));
 }
 
+/** The finger's last 80 ms: when it was and where it was. A release reads its speed
+ * off the whole window by least squares, so one stalled sample just before the finger
+ * lifts cannot take the fling away. A ring of numbers, so a drag allocates nothing. */
+const HISTORY_ROOM = 64;
+const historyAt = new Float64Array(HISTORY_ROOM);
+const historyY = new Float64Array(HISTORY_ROOM);
+let historyStart = 0;
+let historyLength = 0;
+
+function historyReset(): void {
+  historyStart = 0;
+  historyLength = 0;
+}
+
+/** Records one move, dropping the ones that arrived too close to the one before. */
+function historyRecord(at: number, y: number): void {
+  if (historyLength > 0) {
+    const last = (historyStart + historyLength - 1) % HISTORY_ROOM;
+    if (at - historyAt[last] < MIN_SAMPLE_GAP_MS) return;
+  }
+  const slot = (historyStart + historyLength) % HISTORY_ROOM;
+  historyAt[slot] = at;
+  historyY[slot] = y;
+  if (historyLength < HISTORY_ROOM) historyLength++;
+  else historyStart = (historyStart + 1) % HISTORY_ROOM;
+}
+
+/** The finger's speed in dp per second, in the direction the list scrolls, at a
+ * release. Zero when the finger had stopped, or when the window holds too little to
+ * tell a direction from a jitter. */
+function releaseVelocity(now: number): number {
+  // Only the window counts: older samples say nothing about the release.
+  while (historyLength > 0 && now - historyAt[historyStart] > VELOCITY_WINDOW_MS) {
+    historyStart = (historyStart + 1) % HISTORY_ROOM;
+    historyLength--;
+  }
+  if (historyLength < 2) return 0;
+  const newest = (historyStart + historyLength - 1) % HISTORY_ROOM;
+  if (now - historyAt[newest] > STALE_RELEASE_MS) return 0;
+
+  // Least squares: the slope of y against time over the window. Times are taken from
+  // the newest sample so the sums stay small.
+  const t0 = historyAt[newest];
+  let sumT = 0;
+  let sumY = 0;
+  let sumTT = 0;
+  let sumTY = 0;
+  for (let i = 0; i < historyLength; i++) {
+    const k = (historyStart + i) % HISTORY_ROOM;
+    const t = historyAt[k] - t0;
+    const y = historyY[k];
+    sumT += t;
+    sumY += y;
+    sumTT += t * t;
+    sumTY += t * y;
+  }
+  const n = historyLength;
+  const spread = n * sumTT - sumT * sumT;
+  if (spread <= 0) return 0;
+  // Milliseconds to seconds, and the list moves the other way from the finger.
+  return -((n * sumTY - sumT * sumY) / spread) * 1000;
+}
+
+/** The velocity tracker, so a test can drive it without a touch screen. */
+export const velocityTracker = {
+  reset: historyReset,
+  record: historyRecord,
+  release: releaseVelocity,
+};
+
 function touchStart(e: GestureResponderEvent): void {
   if (!state.ready) return;
   if (!state.originKnown) measureViewport();
@@ -329,12 +499,15 @@ function touchStart(e: GestureResponderEvent): void {
     state.drag = null;
   } else if (state.pointers.size === 1) {
     const point = localOf(e);
+    const now = performance.now();
+    // A new finger, a new window: the samples of the last drag say nothing about it.
+    historyReset();
+    historyRecord(now, point.y);
     state.drag = {
       x: point.x,
       y: point.y,
       scroll: state.scroll,
-      time: performance.now(),
-      v: 0,
+      time: now,
       moved: false,
     };
   }
@@ -353,7 +526,6 @@ function touchMove(e: GestureResponderEvent): void {
   if (!drag) return;
   const point = localOf(e);
   const dy = drag.y - point.y;
-  const dt = Math.max(8, now - drag.time);
   if (Math.abs(point.y - drag.y) > 2 || drag.moved) {
     if (!drag.moved) stopAnimation(true);
     drag.moved = true;
@@ -361,7 +533,8 @@ function touchMove(e: GestureResponderEvent): void {
   const next = state.scroll + dy;
   const max = maxScrollNow();
   state.scroll = next < 0 || next > max ? state.scroll + dy * 0.38 : next;
-  drag.v = drag.v * 0.35 + (dy / dt * 1000) * 0.65;
+  // The tracker keeps the window; the release reads the speed off all of it.
+  historyRecord(now, point.y);
   drag.y = point.y;
   drag.time = now;
   requestFrame();
@@ -398,20 +571,27 @@ function touchEnd(e: GestureResponderEvent): void {
   const drag = state.drag;
   if (!drag) return;
   if (drag.moved) {
-    const stale = performance.now() - drag.time > 100;
-    state.fling = { v: reduceMotion() || stale ? 0 : clamp(drag.v, -3600, 3600) };
+    const raw = reduceMotion() ? 0 : releaseVelocity(performance.now());
+    // Below the threshold the finger was not thrown, so the velocity is dropped. The
+    // fling itself still has to exist: the overscroll spring rides on it to bring a
+    // list that was dragged past an edge back to it.
+    state.fling = {
+      v: Math.abs(raw) < MIN_FLING_VELOCITY ? 0 : clamp(raw, -MAX_FLING_VELOCITY, MAX_FLING_VELOCITY),
+    };
     requestFrame();
   } else {
     stopAnimation(true);
     onTap(point);
   }
   state.drag = null;
+  historyReset();
 }
 
 function touchCancel(e: GestureResponderEvent): void {
   for (const touch of e.changedTouches) state.pointers.delete(touch.identifier);
   state.pinch = null;
   state.drag = null;
+  historyReset();
 }
 
 function onWheel(e: WheelEvent): void {

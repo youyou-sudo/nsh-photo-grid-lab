@@ -48,3 +48,4 @@ pnpm-debug.log*
 *.orig
 *.rej
 .cache/
+.alma-snapshots

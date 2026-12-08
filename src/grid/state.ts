@@ -31,7 +31,6 @@ export interface Drag {
   y: number;
   scroll: number;
   time: number;
-  v: number;
   moved: boolean;
 }
 

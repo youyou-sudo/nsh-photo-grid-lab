@@ -90,12 +90,22 @@ function PlaneView(props: { plane: Plane }) {
       <View
         style={{
           position: "absolute",
-          left: props.plane.offsetX,
-          top: props.plane.offsetY,
+          left: 0,
+          top: 0,
           width: props.plane.width / props.plane.sx,
           height: props.plane.height / props.plane.sy,
           transformOrigin: "0 0",
-          transform: [{ scaleX: props.plane.sx }, { scaleY: props.plane.sy }],
+          // The offset is a transform, not left/top: scrolling and pinching then move
+          // the mosaic on the compositor, with no layout pass and no repaint of the
+          // few hundred tiles inside it. translate comes before scale in the list, so
+          // a point still maps to (sx * x + offsetX, sy * y + offsetY), what the
+          // left/top pair gave.
+          transform: [
+            { translateX: props.plane.offsetX },
+            { translateY: props.plane.offsetY },
+            { scaleX: props.plane.sx },
+            { scaleY: props.plane.sy },
+          ],
         }}
       >
         <Each of={props.plane.tiles} key={(tile: Tile) => tile.key}>
