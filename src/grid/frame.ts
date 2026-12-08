@@ -109,7 +109,9 @@ function makePlane(
   level: number, tx: number, ty: number, sx: number, sy: number, alpha: number,
   W: number, H: number, pads: readonly number[], rects: Rect[],
 ): Plane | null {
-  if (alpha < 0.001) return null;
+  // A mosaic that has faded to nothing is not drawn. One asked for at zero opacity on
+  // purpose is: that is how a level is mounted ahead of the zoom that needs it.
+  if (alpha > 0 && alpha < 0.001) return null;
   const c = LEVELS[level];
   const gap = gapFor(c);
 
@@ -223,6 +225,23 @@ export function computeFrame(state: GridState, now: number): Frame {
     const fy = p.y - scroll;
     const crossfade = t * t * (3 - 2 * t);
 
+    // The level this zoom is heading for, mounted before it is needed. Left to itself
+    // a level appears in the one frame the zoom crosses into it, and on a phone that
+    // is two or three hundred tiles at once. Entering early it sits at the scale the
+    // anchor gives it, which is larger than the one it settles at, so it shows a few
+    // dozen tiles and grows into the rest over the whole crossfade. It is painted
+    // first, under both mosaics, and its rects are dropped: nothing invisible is
+    // hit-testable.
+    if (b < LEVELS.length - 1) {
+      const mark = rects.length;
+      const h = layout(anchor.index, b + 1, W, pads);
+      const sxW = p.w / h.w;
+      const syW = p.h / h.h;
+      const warm = makePlane(b + 1, fx - h.x * sxW, fy - h.y * syW, sxW, syW, 0, W, H, pads, rects);
+      if (warm) planes.push(warm);
+      rects.length = mark;
+    }
+
     const f = layout(anchor.index, b, W, pads);
     const sxB = p.w / f.w;
     const syB = p.h / f.h;
@@ -232,7 +251,10 @@ export function computeFrame(state: GridState, now: number): Frame {
     const g = layout(anchor.index, a, W, pads);
     const sxA = p.w / g.w;
     const syA = p.h / g.h;
-    const planeA = makePlane(a, fx - g.x * sxA, fy - g.y * syA, sxA, syA, 1 - crossfade, W, H, pads, rects);
+    // An opacity under one costs the mosaic an offscreen pass of its own, so the
+    // first frames of a crossfade, which are all but opaque, are drawn at one.
+    const alphaA = 1 - crossfade > 0.999 ? 1 : 1 - crossfade;
+    const planeA = makePlane(a, fx - g.x * sxA, fy - g.y * syA, sxA, syA, alphaA, W, H, pads, rects);
     if (planeA) planes.push(planeA);
 
     focal = { index: anchor.index, x: fx, y: fy, w: p.w, h: p.h };

@@ -81,14 +81,24 @@ export const readySignal = signal(false);
 export const playingSignal = signal(false);
 export const hintSignal = signal(true);
 export const announceSignal = signal("");
-/** The JavaScript side of the last frame, in milliseconds: everything tick() does,
- * from the physics to the views' new geometry. What it leaves of the refresh is
- * what the platform has for drawing. */
-export const frameCostSignal = signal(0);
-/** The measured cadence, for the hosts that have no performance monitor (Android,
- * among them): rAF arrivals a second, their mean gap, the share of gaps that missed
- * the display's own budget, and the refresh rate that budget was taken from. */
-export const cadenceSignal = signal({ fps: 0, gap: 0, late: 0, hz: 60, count: 0 });
+/** What the probe over the grid shows, written four times a second. Writing it on
+ * every frame would re-render the probe's own text on every frame, on the budget it
+ * measures. */
+export const perfSignal = signal({
+  /** rAF arrivals a second, over the last whole second. */
+  fps: 0,
+  /** The JavaScript side of a frame, in milliseconds: everything tick() does, from
+   * the physics to the views' new geometry, smoothed. */
+  js: 0,
+  /** The share of the last second's frames that missed the display's own budget. */
+  late: 0,
+  /** How many frames that was. */
+  lateCount: 0,
+  /** The refresh rate the budget was taken from, in hertz. */
+  hz: 60,
+  /** The tiles alive in the grid's views. */
+  tiles: 0,
+});
 let cadenceStart = 0;
 let cadenceFrames = 0;
 let cadenceGap = 0;
@@ -101,9 +111,14 @@ let cadenceGapCount = 0;
  * up and creeps back up slowly, so a run of dropped frames cannot talk it into
  * calling itself slow. */
 let cadencePeriod = 16.7;
-/** The smoothed JavaScript cost of a frame, and when it was last published. */
+let cadenceFps = 0;
+let cadenceLate = 0;
+let cadenceLateCount = 0;
+/** The smoothed JavaScript cost of a frame. */
 let frameCost = 0;
-let frameCostAt = 0;
+/** The tiles alive in the grid's views, and the probe's refresh. */
+let liveTiles = 0;
+let perfTimer = 0;
 /** When the chrome around the grid last read its small values. */
 let hudAt = 0;
 /** The date the HUD shows, kept so it is not rebuilt on every frame. */
@@ -146,6 +161,9 @@ function publish(now: number): void {
   }
   const frame = computeFrame(state, now);
   state.rects = frame.rects;
+  let tiles = 0;
+  for (const plane of frame.planes) tiles += plane.tiles.length;
+  liveTiles = tiles;
   // The date only moves a few times a second, so its string is built once per change.
   const lang = langSignal();
   if (frame.dateIndex !== dateIndex || lang !== dateLang) {
@@ -237,14 +255,8 @@ function tick(now: number): void {
 
   publish(now);
 
-  // Smoothed, so the readout does not flicker between neighbouring frames, and
-  // published ten times a second: the probe shows two decimals, and a signal written
-  // on every frame re-rendered its rows on every frame, on the budget it measures.
+  // Smoothed, so the readout does not flicker between neighbouring frames.
   frameCost += (performance.now() - started - frameCost) * 0.08;
-  if (now - frameCostAt >= 100) {
-    frameCostAt = now;
-    frameCostSignal.set(frameCost);
-  }
 
   // The cadence, counted here: the arrival gap is what the display actually gave
   // us, whatever the platform's own monitor would have said.
@@ -268,13 +280,9 @@ function tick(now: number): void {
     for (let i = 0; i < cadenceGapCount; i++) {
       if (cadenceGaps[i] > cadencePeriod * 1.5) late++;
     }
-    cadenceSignal.set({
-      fps: (cadenceFrames * 1000) / elapsed,
-      gap: cadenceGap,
-      late: cadenceGapCount ? late / cadenceGapCount : 0,
-      hz: 1000 / cadencePeriod,
-      count: cadenceFrames,
-    });
+    cadenceFps = (cadenceFrames * 1000) / elapsed;
+    cadenceLate = cadenceGapCount ? late / cadenceGapCount : 0;
+    cadenceLateCount = late;
     cadenceStart = now;
     cadenceFrames = 0;
     cadenceGapCount = 0;
@@ -760,10 +768,28 @@ function measureViewport(): void {
 
 let started = false;
 
+/** Refreshes the probe four times a second, whether or not the grid is moving: the
+ * frame loop only runs while something is animating, and a probe that froze with it
+ * would hide the very stall it exists to show. */
+function startProbe(): void {
+  if (perfTimer) return;
+  perfTimer = setInterval(() => {
+    perfSignal.set({
+      fps: cadenceFps,
+      js: frameCost,
+      late: cadenceLate,
+      lateCount: cadenceLateCount,
+      hz: 1000 / cadencePeriod,
+      tiles: liveTiles,
+    });
+  }, 250);
+}
+
 /** Loads the photographs once and lays the grid at its first, 3-column level. */
 function start(): void {
   if (started) return;
   started = true;
+  startProbe();
   loadPhotos().then(() => {
     state.ready = true;
     state.scroll = layout(216, 1, state.W, state.pads).y;

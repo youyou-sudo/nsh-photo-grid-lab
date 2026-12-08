@@ -1,53 +1,54 @@
-// A small readout of what the platform's performance monitor reports, shown only
-// while it measures (`nsh run --fps`, `NSH_FPS=1` or `setFpsEnabled(true)`).
+// The probe over the grid: four numbers, refreshed four times a second.
+//
+// It reads one signal that the engine writes on a 250 ms timer, so its text is never
+// rebuilt on a frame. It is drawn opaque and dark on purpose: the first version was
+// paper-coloured at 10 pt over a paper-coloured photo wall, which is to say invisible
+// on the phones it was written for.
 
-import { Text, View, View as Box, fpsEnabled, perfStats, platform } from "nsh";
-import { cadenceSignal, frameCostSignal, readySignal } from "../grid/engine";
-import { photos } from "../grid/photos";
+import { Text, View, fpsEnabled, perfStats } from "nsh";
+import { perfSignal, readySignal } from "../grid/engine";
+
+const LABEL = "#b9bcc4";
+const VALUE = "#ffffff";
 
 function row(label: string, value: string) {
   return (
     <View style={{ flexDirection: "row", gap: 6 }}>
-      <Text style={{ fontSize: 10, color: "#9a9a94", width: 52 }}>{label}</Text>
-      <Text style={{ fontSize: 10, color: "#17191e" }}>{value}</Text>
+      <Text style={{ fontSize: 11, color: LABEL, width: 44 }}>{label}</Text>
+      <Text style={{ fontSize: 11, color: VALUE, fontVariant: ["tabular-nums"] }}>{value}</Text>
     </View>
   );
 }
 
-/** The monitor's last second, over the app. Nothing at all when it is off. */
+/** The engine's own numbers, plus the platform's where it has a monitor. */
 export function FpsProbe() {
   if (!readySignal()) return null;
+  const p = perfSignal();
   const stats = fpsEnabled() ? perfStats() : null;
-  const memory = stats === null || stats.memory === null ? "n/a" : (stats.memory / 1048576).toFixed(0) + " MB";
-  const cadence = cadenceSignal();
-  // NSH shows its own panel on macOS and Linux; this is for the platforms it does not.
-  const overPanel = platform.os === "macos" || platform.os === "linux";
   return (
     <View
       style={{
         position: "absolute",
         left: 8,
         top: 8,
-        paddingTop: 6,
-        paddingBottom: 6,
+        // Above the grid, the date pill, the shade and the loading overlay alike.
+        zIndex: 9999,
+        paddingTop: 5,
+        paddingBottom: 5,
         paddingLeft: 8,
         paddingRight: 8,
-        borderRadius: 7,
-        backgroundColor: overPanel ? "rgba(255,255,255,0.75)" : "rgba(248,247,244,0.92)",
-        borderWidth: 1,
-        borderColor: "#e2e0da",
+        borderRadius: 6,
+        backgroundColor: "rgba(16,17,20,0.82)",
         pointerEvents: "none",
         gap: 1,
       }}
     >
-      {row("rAF", cadence.fps.toFixed(1) + " fps")}
-      {row("gap", cadence.gap.toFixed(2) + " ms")}
-      {row("late", (cadence.late * 100).toFixed(0) + "% of " + cadence.hz.toFixed(0) + " Hz")}
-      {row("js", frameCostSignal().toFixed(2) + " ms")}
-      {row("photos", String(photos.length))}
-      {stats === null ? null : row("fps", stats.fps.toFixed(1) + " / " + (stats.refreshRate === null ? "?" : stats.refreshRate.toFixed(0)) + " Hz")}
-      {stats === null ? null : row("dropped", (stats.dropped * 100).toFixed(1) + "%")}
-      {stats === null ? null : row("memory", memory)}
+      {row("fps", p.fps.toFixed(0))}
+      {row("js", p.js.toFixed(1) + " ms")}
+      {row("late", p.lateCount + " / " + (p.late * 100).toFixed(0) + "%")}
+      {row("tiles", String(p.tiles))}
+      {row("hz", p.hz.toFixed(0))}
+      {stats === null ? null : row("host", stats.fps.toFixed(0) + " fps")}
     </View>
   );
 }

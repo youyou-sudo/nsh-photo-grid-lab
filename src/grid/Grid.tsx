@@ -92,8 +92,17 @@ function PlaneView(props: { plane: Plane }) {
           position: "absolute",
           left: 0,
           top: 0,
-          width: props.plane.width / props.plane.sx,
-          height: props.plane.height / props.plane.sy,
+          // The offset layer's box is the clipping box's, in screen points, and it
+          // never changes: it used to be that box divided by the scale, which moved on
+          // every frame of a pinch. Nothing inside is laid out by it — every tile is
+          // absolutely positioned against the layer's origin and carries its own
+          // geometry — so the box only has to not clip them. It does not: this view
+          // does not clip, the one around it does, and that one is the same size at
+          // every scale. If a host ever did clip a layer to its own bounds, tiles
+          // would go missing at the edges while zoomed out; restoring the two
+          // divisions by sx and sy below puts them back.
+          width: props.plane.width,
+          height: props.plane.height,
           transformOrigin: "0 0",
           // The offset is a transform, not left/top: scrolling and pinching then move
           // the mosaic on the compositor, with no layout pass and no repaint of the

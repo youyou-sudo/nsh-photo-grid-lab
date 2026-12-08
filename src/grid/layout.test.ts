@@ -85,7 +85,14 @@ test("the anchored crossfade pins both mosaics to the same photograph", async ()
   s.scroll = p.y + 0.5 * p.h - point.y;
   const frame = computeFrame(s, 0);
 
-  expect(frame.planes.length).toBe(2);
+  // Two mosaics crossfading, plus the level ahead of the zoom, already mounted and
+  // invisible: it draws nothing, so it leaves no hit-test rect behind.
+  expect(frame.planes.length).toBe(3);
+  expect(frame.planes[0].level).toBe(3);
+  expect(frame.planes[0].opacity).toBe(0);
+  expect(frame.rects.length).toBe(
+    frame.planes[1].tiles.length + frame.planes[2].tiles.length + 1,
+  );
   const focal = frame.focal!;
   expect(focal.index).toBe(40);
   expect(Math.abs(focal.x - (p.x + s.panX))).toBeLessThan(1e-6);
@@ -120,6 +127,9 @@ test("the anchored crossfade pins both mosaics to the same photograph", async ()
     expect(Math.abs(plane.left + plane.offsetX + wanted!.left * plane.sx - focal.x)).toBeLessThan(1e-6);
     expect(Math.abs(plane.top + plane.offsetY + wanted!.top * plane.sy - focal.y)).toBeLessThan(1e-6);
     expect(Math.abs(wanted!.width * plane.sx - focal.w)).toBeLessThan(1e-6);
+
+    // The pre-warmed level contributes no rects, so it contributes no offset either.
+    if (plane.opacity === 0) continue;
 
     // Every drawn tile obeys screen = plane origin + local * scale.
     for (let i = 0; i < plane.tiles.length; i++) {
@@ -223,8 +233,9 @@ test("tiles keep a stable identity while the visible window slides", async () =>
   const first = build(0);
   const second = build(24);
 
-  expect(first.planes.length).toBe(2);
-  expect(second.planes.length).toBe(2);
+  // Two mosaics crossfading, plus the level ahead of the zoom mounted invisible.
+  expect(first.planes.length).toBe(3);
+  expect(second.planes.length).toBe(3);
 
   // The key names the cell alone: the level, then the record of a single column
   // or the row and column of a grid. No per-frame geometry can appear in it.
