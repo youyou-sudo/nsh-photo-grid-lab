@@ -1,7 +1,13 @@
 {
-  "name": "nsh-photo-grid-lab",
+  "name": "Photo Grid Lab",
   "id": "io.github.youyousudo.photogridlab",
   "version": "1.0.1",
   "build": 2,
+  "icon": {
+    "android": { "foreground": "icon-android.png", "background": "#f8f7f4" },
+    "macos": "icon.png",
+    "windows": "icon.png",
+    "linux": "icon.png"
+  },
   "dependencies": {}
 }

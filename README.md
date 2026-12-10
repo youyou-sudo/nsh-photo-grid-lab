@@ -38,6 +38,7 @@ src/grid/        缩放与渲染：constants / state / photos / layout / frame /
 src/ui/          外壳与浮层：Surface / Header / ZoomDock / DateHud / GestureHint / …
 src/i18n.ts      中英字符串
 assets/photos/   28 张素材，确定性拼成 864 条记录
+icon.png         应用图标，`python tools/make-icon.py` 生成
 demo/index.html  网页演示介绍页
 ```
 

@@ -24,7 +24,9 @@ if (Test-Path $NdkBin) {
 nsh package --target web
 if ($LASTEXITCODE -ne 0) { throw "nsh package failed." }
 
-$out = Join-Path $root ".nsh\out\nsh-photo-grid-lab"
+# nsh names the packaged site after nsh.json's display name.
+$appName = (Get-Content (Join-Path $root "nsh.json") -Raw | ConvertFrom-Json).name
+$out = Join-Path $root ".nsh\out\$appName"
 if (-not (Test-Path $out)) { throw "package output is missing: $out" }
 
 if (Test-Path (Join-Path $root "demo\app")) {
