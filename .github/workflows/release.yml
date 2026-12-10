@@ -262,10 +262,14 @@ jobs:
   release:
     name: Publish the release
     needs: [linux, windows, macos, android]
+    # GitHub-hosted macOS runners run out of capacity regularly and cancel the job before it starts;
+    # publish whatever the other platforms built instead of blocking on it.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           path: dist
           merge-multiple: true
@@ -278,6 +282,12 @@ jobs:
           TAG: ${{ inputs.tag || 'nightly' }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No build artifacts; nothing to publish."
+            exit 0
+          fi
           ls -la dist
 
           if [ "$TAG" = "nightly" ]; then
@@ -289,5 +299,5 @@ jobs:
             gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes
           fi
 
-          gh release upload "$TAG" dist/* --clobber
+          gh release upload "$TAG" "${files[@]}" --clobber
           gh release view "$TAG" --json url -q .url

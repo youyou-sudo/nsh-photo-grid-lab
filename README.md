@@ -50,6 +50,6 @@ demo/index.html  网页演示介绍页
 ## CI
 
 - `pages.yml`：`debian:trixie-slim` 容器里装 nsh → `nsh package --target web` → 发布到 Pages。
-- `release.yml`：master 更新或手动触发，并行构建 linux（tar.gz / deb / rpm / tui / web）、windows、macOS + iOS、Android，挂到 Release（默认滚动 `nightly`）。
+- `release.yml`：master 更新或手动触发，并行构建 linux（tar.gz / deb / rpm / tui / web）、windows、macOS + iOS、Android，挂到 Release（默认滚动 `nightly`）。GitHub 的 macOS runner 经常排不到队被取消，这种情况其余平台的产物照常发布，重跑补上 macOS 即可。
 
 首次启用：Settings → Pages 的 Source 选 GitHub Actions；Actions 的 Workflow permissions 放开到 Read and write。
