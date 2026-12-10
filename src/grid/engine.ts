@@ -46,6 +46,31 @@ export const STALE_RELEASE_MS = 50;
 export const MIN_SAMPLE_GAP_MS = 2;
 
 /**
+ * How many points one line of a wheel's `deltaMode: "lines"` delta is worth.
+ *
+ * A notch of a mouse wheel is reported in lines, not points: on the Windows backend a
+ * notch is 120 raw units, which the platform turns into 3 lines (its `lines_per_notch`,
+ * 3 by default). A line is worth a different number of points to a scroll and to a zoom:
+ *
+ * - Scrolling keeps the platform's own convention, 16 points a line, so a notch moves
+ *   the list as far as the platform's own scrolling would.
+ * - Zooming reads a line as 33 points, which is nsh's own web runtime's rule for
+ *   Ctrl + wheel (`e.deltaY * 33`). A Windows notch is then 3 * 33 = 99 points, and a
+ *   browser reports one notch of a wheel as roughly 100 points, so one notch adds the
+ *   same zoom level on the desktop as on the web (~0.6).
+ */
+const SCROLL_POINTS_PER_LINE = 16;
+const ZOOM_POINTS_PER_LINE = 33;
+
+/** Zoom levels per octave of pinch scale: one doubling of the fingers' separation (or of a
+ * trackpad pinch's reported scale) is worth 1.35 zoom levels. Shared by the touch path and
+ * the trackpad path, so both gestures zoom alike. */
+const PINCH_GAIN = 1.35;
+/** The smallest cumulative scale a pinch may reach, so log2() stays finite when a backend
+ * reports a step of -1 or less (the scale would collapse to zero or below). */
+const MIN_PINCH_SCALE = 0.01;
+
+/**
  * How far a coasting list travels in one step, in dp.
  *
  * The velocity is v(t) = v0 · rate^t with t in milliseconds, so the distance over a
@@ -864,7 +889,7 @@ function touchMove(e: GestureResponderEvent): void {
   if (state.pinch && state.pointers.size >= 2) {
     const ratio = Math.log2(Math.max(8, distancePoints()) / Math.max(8, state.pinch.distance));
     const c = centerPoints();
-    pendingPinchZ = state.pinch.z - ratio * 1.35;
+    pendingPinchZ = state.pinch.z - ratio * PINCH_GAIN;
     pendingPinchX = c.x;
     pendingPinchY = c.y;
     if (now - lastTouchCommitAt >= TOUCH_COMMIT_COALESCE_MS) {
@@ -973,7 +998,10 @@ function onWheel(e: WheelEvent): void {
   markInteracted();
   if (e.modifiers.control || e.modifiers.platform) {
     if (!state.zoomSession || state.zoomSession.kind !== "wheel") beginZoom(e.position, "wheel");
-    applyZoom(state.z + clamp(e.delta.y, -120, 120) * 0.006);
+    // Lines are normalized to points first, so one notch zooms as far on a native desktop
+    // (lines) as it does in a browser (points); a points delta is used exactly as before.
+    const points = e.deltaMode === "lines" ? e.delta.y * ZOOM_POINTS_PER_LINE : e.delta.y;
+    applyZoom(state.z + clamp(points, -120, 120) * 0.006);
     clearTimeout(state.wheelTimer);
     state.wheelTimer = setTimeout(settle, 160);
     return;
@@ -985,7 +1013,7 @@ function onWheel(e: WheelEvent): void {
   }
   stopAnimation(true);
   state.panX = 0;
-  const units = e.deltaMode === "lines" ? 16 : 1;
+  const units = e.deltaMode === "lines" ? SCROLL_POINTS_PER_LINE : 1;
   const delta = e.delta.y * units;
   const rawNext = state.scroll + delta;
   state.scroll = clamp(rawNext, 0, maxScrollNow());
@@ -995,24 +1023,28 @@ function onWheel(e: WheelEvent): void {
   requestFrame();
 }
 
+/** The zoom the running pinch began at, and its scale since then (1 = unchanged). */
 let pinchZ = 0;
-let pinchSum = 0;
+let pinchScale = 1;
 
 function onPinch(e: PinchEvent): void {
   if (!state.ready) return;
-  if (e.phase === "start") {
+  if (e.phase === "end") {
+    // Backends report no change at the end (the web runtime sends 0): the gesture just stops.
+    settle();
+    return;
+  }
+  if (e.phase === "start" || state.zoomSession === null || state.zoomSession.kind !== "trackpad") {
     stopDemo();
     beginZoom(e.position, "trackpad");
     pinchZ = state.z;
-    pinchSum = 0;
-    return;
+    pinchScale = 1;
   }
-  if (e.phase === "move") {
-    applyZoom(pinchZ - Math.log2((pinchSum + e.delta) / Math.max(pinchSum, 0.0001)) * 1.35);
-    pinchSum += e.delta;
-    return;
-  }
-  settle();
+  if (!Number.isFinite(e.delta)) return;
+  // `delta` is how much the scale changed since the last event, so the scale since the
+  // start is the product of the steps, never their sum.
+  pinchScale = Math.max(pinchScale * Math.max(1 + e.delta, MIN_PINCH_SCALE), MIN_PINCH_SCALE);
+  applyZoom(pinchZ - Math.log2(pinchScale) * PINCH_GAIN, e.position);
 }
 
 function step(direction: number): void {
