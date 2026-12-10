@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<title>NSH Photo Grid Lab — 捏合缩放照片墙</title>
+<style>
+  :root{
+    --paper:#f8f7f4;
+    --stage:#eeedea;
+    --ink:#17191e;
+    --muted:#85857f;
+    --line:#e2e1dc;
+    --blue:#1677ff;
+    --card:#ffffff;
+    --radius:22px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;min-height:100%}
+  body{
+    background:var(--paper);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+    line-height:1.6;
+  }
+  a{color:inherit}
+  .wrap{max-width:1180px;margin:0 auto;padding:34px 24px 72px}
+
+  /* ---------- top bar ---------- */
+  .top{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:10px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+  .brand b{color:var(--ink);font-weight:600;letter-spacing:.02em;text-transform:none;font-size:14px}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--blue);box-shadow:0 0 0 4px #1677ff14}
+  .top-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .pill{
+    display:inline-flex;align-items:center;gap:7px;
+    padding:9px 15px;border-radius:999px;border:1px solid var(--line);
+    background:#fff;color:var(--ink);font-size:13px;text-decoration:none;
+    transition:background .18s,border-color .18s,transform .18s;
+  }
+  .pill:hover{background:#fff;border-color:#cfcec8;transform:translateY(-1px)}
+  .pill.primary{background:var(--ink);border-color:var(--ink);color:#fff}
+  .pill.primary:hover{background:#2b2e35;border-color:#2b2e35}
+  .lang{border:none;background:transparent;color:var(--muted);font:inherit;font-size:12px;cursor:pointer;padding:8px 6px}
+  .lang:hover{color:var(--ink)}
+
+  /* ---------- hero ---------- */
+  .hero{
+    display:grid;grid-template-columns:minmax(0,1fr) minmax(0,460px);
+    gap:52px;align-items:center;margin-top:52px;
+  }
+  .eyebrow{
+    display:inline-flex;align-items:center;gap:8px;font-size:12px;letter-spacing:.04em;
+    color:var(--muted);border:1px solid var(--line);background:#fff;
+    padding:6px 12px;border-radius:999px;margin-bottom:22px;
+  }
+  h1{
+    font-size:clamp(38px,5.2vw,62px);line-height:1.06;letter-spacing:-.035em;
+    font-weight:600;margin:0 0 16px;
+  }
+  .lede{font-size:17px;color:#5f6066;max-width:34em;margin:0 0 26px}
+  .lede strong{color:var(--ink);font-weight:600}
+  .facts{display:flex;gap:26px;flex-wrap:wrap;margin:0;padding:20px 0 0;border-top:1px solid var(--line)}
+  .fact{min-width:84px}
+  .fact .n{font-size:24px;font-weight:600;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .fact .k{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+
+  /* ---------- live stage ---------- */
+  .stage-wrap{position:relative}
+  .stage{
+    position:relative;border-radius:30px;overflow:hidden;background:var(--stage);
+    box-shadow:0 24px 70px -28px #1a1d2222, 0 1px 0 #ffffffcc inset;
+    height:min(924px, calc(100vh - 120px));min-height:620px;
+  }
+  .stage iframe{display:block;width:100%;height:100%;border:0;background:var(--stage)}
+  .stage-note{
+    display:flex;align-items:center;justify-content:space-between;gap:12px;
+    margin-top:12px;font-size:12px;color:var(--muted);
+  }
+  .stage-note a{text-decoration:none;border-bottom:1px solid #c9c8c2;color:#55565c}
+  .stage-note a:hover{color:var(--ink);border-color:var(--ink)}
+
+  /* ---------- comparison ---------- */
+  section.block{margin-top:88px}
+  .block-head{display:flex;align-items:baseline;justify-content:space-between;gap:20px;flex-wrap:wrap;margin-bottom:26px}
+  .block-head h2{font-size:clamp(24px,3vw,32px);letter-spacing:-.025em;font-weight:600;margin:0}
+  .block-head p{margin:0;color:var(--muted);font-size:13px;max-width:30em}
+
+  .compare{display:grid;grid-template-columns:1fr 1fr;gap:22px}
+  .col{
+    background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+    padding:24px 24px 22px;
+  }
+  .col h3{margin:0 0 4px;font-size:17px;font-weight:600;letter-spacing:-.01em}
+  .col .tag{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+  .col.ours{border-color:#cfd9e9;box-shadow:0 10px 30px -22px #1677ff55}
+  .col p{font-size:14px;color:#5f6066;margin:14px 0 0}
+
+  .grid-viz{
+    display:grid;grid-template-columns:repeat(5,1fr);gap:4px;
+    margin-top:18px;aspect-ratio:5/3;max-width:330px;
+  }
+  .grid-viz span{border-radius:5px;background:#d9d7d1}
+  .grid-viz span.photo{background:linear-gradient(135deg,#b8c3cf,#8fa1b3)}
+  .grid-viz span.photo.p2{background:linear-gradient(135deg,#cfc1b1,#b09a86)}
+  .grid-viz span.photo.p3{background:linear-gradient(135deg,#b9cbb8,#93ae94)}
+  .grid-viz span.blank{background:#fff;border:1px dashed #d8d6cf}
+  .viz-cap{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted);margin-top:10px}
+  .viz-cap .arrow{color:#b9b7b0}
+
+  .keys{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 26px;margin-top:34px}
+  .key{display:flex;gap:12px;align-items:flex-start}
+  .key .kbd{
+    flex:none;display:inline-flex;align-items:center;justify-content:center;
+    min-width:44px;height:26px;padding:0 9px;border-radius:7px;border:1px solid var(--line);
+    background:#fff;font-size:11px;color:#55565c;letter-spacing:.02em;
+  }
+  .key .txt{font-size:14px;color:#5f6066}
+  .key .txt b{display:block;color:var(--ink);font-weight:600;font-size:14px}
+
+  .how{
+    margin-top:22px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:18px;
+  }
+  .how .card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px 20px 18px}
+  .how .card .idx{font-size:11px;letter-spacing:.08em;color:var(--blue);text-transform:uppercase}
+  .how .card h4{margin:8px 0 6px;font-size:15px;font-weight:600}
+  .how .card p{margin:0;font-size:13px;color:#63646a}
+
+  footer{
+    margin-top:80px;padding-top:22px;border-top:1px solid var(--line);
+    display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;
+    font-size:12px;color:var(--muted)
+  }
+  footer a{text-decoration:none;border-bottom:1px solid #d3d1cb}
+
+  /* i18n */
+  body[data-lang="en"] .zh{display:none}
+  body:not([data-lang="en"]) .en{display:none}
+
+  @media (max-width:960px){
+    .hero{grid-template-columns:1fr;gap:34px;margin-top:36px}
+    .compare,.how{grid-template-columns:1fr}
+    .keys{grid-template-columns:1fr}
+    .stage{height:min(82vh,880px);min-height:560px}
+  }
+  @media (max-width:600px){
+    .wrap{padding:22px 16px 52px}
+    h1{font-size:40px}
+    .stage{border-radius:22px;height:calc(100dvh - 260px);min-height:480px}
+  }
+</style>
+</head>
+<body data-lang="zh">
+<div class="wrap">
+
+  <header class="top">
+    <div class="brand"><span class="dot"></span><b>NSH Photo Grid Lab</b> <span>/ web demo</span></div>
+    <div class="top-actions">
+      <a class="pill zh" href="https://github.com/one-num-three/photo-grid-lab" target="_blank" rel="noopener">原始项目 ↗</a>
+      <a class="pill en" href="https://github.com/one-num-three/photo-grid-lab" target="_blank" rel="noopener">Original ↗</a>
+      <a class="pill zh primary" href="app/index.html" target="_blank" rel="noopener">独立演示 ↗</a>
+      <a class="pill en primary" href="app/index.html" target="_blank" rel="noopener">Standalone ↗</a>
+      <button class="lang" id="langBtn" aria-label="Switch language">EN</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div>
+        <span class="eyebrow zh">NSH 移植版 · 参考 photo-grid-lab</span>
+        <span class="eyebrow en">An NSH port of photo-grid-lab</span>
+        <h1 class="zh">一个手势，<br>整座相库。</h1>
+        <h1 class="en">One gesture.<br>A whole library.</h1>
+        <p class="lede zh">用 <strong>NSH</strong> 重写的捏合缩放照片墙：1 / 3 / 5 / 9 / 13 每行连续过渡，手指按住的照片始终停在手心里。网页版就是桌面应用本身，直接打包出来跑。</p>
+        <p class="lede en">A pinch-to-zoom photo wall rewritten in <strong>NSH</strong>: continuous travel between 1, 3, 5, 9 and 13 photos per row, with the photo under your fingers staying anchored. This page runs the real packaged web build.</p>
+        <div class="facts">
+          <div class="fact"><div class="n">864</div><div class="k zh">张照片</div><div class="k en">photos</div></div>
+          <div class="fact"><div class="n">5</div><div class="k zh">档密度</div><div class="k en">densities</div></div>
+          <div class="fact"><div class="n">28</div><div class="k zh">张素材</div><div class="k en">sources</div></div>
+          <div class="fact"><div class="n">0</div><div class="k zh">运行时依赖</div><div class="k en">deps</div></div>
+        </div>
+      </div>
+
+      <div class="stage-wrap">
+        <div class="stage">
+          <iframe src="app/index.html" title="Photo grid live demo" allow="fullscreen"></iframe>
+        </div>
+        <div class="stage-note">
+          <span class="zh">实时运行 · 可直接在上面捏合、拖动、点「演示」</span>
+          <span class="en">Live · pinch, drag and hit “Demo” right here</span>
+          <a class="zh" href="app/index.html" target="_blank" rel="noopener">新窗口打开</a>
+          <a class="en" href="app/index.html" target="_blank" rel="noopener">Open in a tab</a>
+        </div>
+      </div>
+    </div>
+
+    <section class="block">
+      <div class="block-head">
+        <h2 class="zh">和原版差在哪</h2>
+        <h2 class="en">Where it differs</h2>
+        <p class="zh">同一个目标——让手指下的照片不跑——两种解法。</p>
+        <p class="en">Same goal, two solutions: keep the photo under your fingers still.</p>
+      </div>
+
+      <div class="compare">
+        <div class="col">
+          <div class="tag zh">原版 · photo-grid-lab</div>
+          <div class="tag en">Original · photo-grid-lab</div>
+          <h3 class="zh">白色占位图</h3>
+          <h3 class="en">White placeholders</h3>
+          <div class="grid-viz" aria-hidden="true">
+            <span class="blank"></span><span class="blank"></span>
+            <span class="photo"></span><span class="photo p2"></span><span class="photo p3"></span>
+            <span class="blank"></span><span class="blank"></span>
+            <span class="photo p2"></span><span class="photo p3"></span><span class="photo"></span>
+            <span class="blank"></span><span class="blank"></span>
+            <span class="photo p3"></span><span class="photo"></span><span class="photo p2"></span>
+          </div>
+          <div class="viz-cap zh"><span class="arrow">↳</span> 整行向右推 N 格，让锚点照片落在手指下，开头留白</div>
+          <div class="viz-cap en"><span class="arrow">↳</span> the row shifts N cells, leaving blank slots at the start</div>
+          <p class="zh">每个档位记一个 <code>pads[level]</code>。捏合开始时把整行往旁边推几格，被推出的格子不画照片，只剩 <code>#f8f7f4</code> 的纸色底——就是那排「白色占位图」。</p>
+          <p class="en">Each level keeps <code>pads[level]</code>. When a pinch starts the row is shifted a few cells; the shifted-out cells hold no photo and show the <code>#f8f7f4</code> paper — the “white placeholder” row.</p>
+        </div>
+
+        <div class="col ours">
+          <div class="tag zh">这个版本 · nsh-photo-grid-lab</div>
+          <div class="tag en">This port · nsh-photo-grid-lab</div>
+          <h3 class="zh">直接删照片</h3>
+          <h3 class="en">Delete the leading photos</h3>
+          <div class="grid-viz" aria-hidden="true">
+            <span class="photo"></span><span class="photo p2"></span><span class="photo p3"></span><span class="photo p2"></span><span class="photo"></span>
+            <span class="photo p3"></span><span class="photo"></span><span class="photo p2"></span><span class="photo p3"></span><span class="photo p2"></span>
+            <span class="photo p2"></span><span class="photo p3"></span><span class="photo"></span><span class="photo p2"></span><span class="photo"></span>
+          </div>
+          <div class="viz-cap zh"><span class="arrow">↳</span> 开头 N 张直接从这一档的列表里去掉，后面的照片前移补齐</div>
+          <div class="viz-cap en"><span class="arrow">↳</span> the first N records leave the level; the rest move up flush</div>
+          <p class="zh">同样按锚点算出每档开头要去掉几张（<code>drops[level]</code>），但语义是「删」：后面的照片整体前移，网格贴着左右边缘，全程没有空白格。</p>
+          <p class="en">Drops per level are computed from the same anchor, but they mean “remove”: the rest of the list moves forward, the plane stays flush, no blank cells anywhere.</p>
+        </div>
+      </div>
+
+      <div class="keys">
+        <div class="key">
+          <span class="kbd">↑ top</span>
+          <div class="txt zh"><b>回到顶部才补回来</b>向上滚到顶部（<code>scroll ≤ 0</code> 且向上滚）就把被隐藏的照片恢复，并清零 <code>drops</code>；保持滚动方向的判断，惯性时看释放速度的方向。</div>
+          <div class="txt en"><b>Restored at the top</b>Scrolling up to the top (<code>scroll ≤ 0</code>, upward delta) brings the hidden photos back and zeroes <code>drops</code>; the check follows the scroll direction — the release velocity when a fling coasts.</div>
+        </div>
+        <div class="key">
+          <span class="kbd">Δ</span>
+          <div class="txt zh"><b>列表会变，画面不变</b>照片总数固定 864，删掉的开头几张让锚点留在手指中心；恢复后列表回到完整顺序，直到下一次捏合重新隐藏。</div>
+          <div class="txt en"><b>The list moves, the picture doesn't</b>Still 864 records; the deleted head keeps the anchor centred, and the full order returns on the next trip to the top until a pinch hides it again.</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="block-head">
+        <h2 class="zh">怎么玩</h2>
+        <h2 class="en">What to try</h2>
+        <p class="zh">触屏和鼠标都行。</p>
+        <p class="en">Touch or mouse, both work.</p>
+      </div>
+      <div class="how">
+        <div class="card">
+          <div class="idx">01</div>
+          <h4 class="zh">双指捏合</h4><h4 class="en">Two-finger pinch</h4>
+          <p class="zh">连续缩放，松手落到最近的密度。触控板捏合和 Ctrl/⌘ + 滚轮同理。</p>
+          <p class="en">Zoom continuously, settle on the nearest density. Trackpad pinch and Ctrl/⌘ + wheel do the same.</p>
+        </div>
+        <div class="card">
+          <div class="idx">02</div>
+          <h4 class="zh">单指拖动</h4><h4 class="en">One-finger drag</h4>
+          <p class="zh">带惯性，越界有阻尼和回弹；向上滑到顶部会把开头被删的照片补回来。</p>
+          <p class="en">With momentum, damped overscroll and spring-back; a trip to the top restores the deleted head.</p>
+        </div>
+        <div class="card">
+          <div class="idx">03</div>
+          <h4 class="zh">底部 Dock</h4><h4 class="en">Bottom dock</h4>
+          <p class="zh">缩小 / 放大按钮加 5 档滑块；双击跳一档，单击留白环。</p>
+          <p class="en">Zoom-out/in buttons plus a five-step slider; double-tap steps one level, a tap rings the photo.</p>
+        </div>
+        <div class="card">
+          <div class="idx">04</div>
+          <h4 class="zh">「演示」</h4><h4 class="en">“Demo”</h4>
+          <p class="zh">自动跑一遍密度序列，看列表在每一档怎么重新对齐。</p>
+          <p class="en">Plays the density sequence so you can watch the list re-align at every level.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span class="zh">网页版由 <code>nsh package --target web</code> 打包，CI 每次提交都会重新构建。</span>
+    <span class="en">Built with <code>nsh package --target web</code>; CI rebuilds it on every push.</span>
+    <span><a href="https://github.com/one-num-three/photo-grid-lab" target="_blank" rel="noopener">photo-grid-lab</a> · MIT</span>
+  </footer>
+</div>
+
+<script>
+  const btn = document.getElementById('langBtn');
+  const body = document.body;
+  btn.addEventListener('click', () => {
+    const en = body.dataset.lang !== 'en';
+    body.dataset.lang = en ? 'en' : 'zh';
+    btn.textContent = en ? '中' : 'EN';
+    btn.setAttribute('aria-label', en ? 'Switch to Chinese' : 'Switch to English');
+  });
+</script>
+</body>
+</html>
