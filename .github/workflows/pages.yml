@@ -1,0 +1,81 @@
+name: Pages
+
+# Builds the web target with nsh and publishes it to GitHub Pages:
+# _site/index.html   the showcase page (demo/index.html, tracked in git)
+# _site/app/         the packaged site (`nsh package --target web`)
+#
+# demo/app/ is not committed; it only exists locally after tools/build-web-demo.ps1 for a preview.
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "App.tsx"
+      - "src/**"
+      - "assets/**"
+      - "demo/index.html"
+      - "nsh.json"
+      - "nsh.lock"
+      - "tsconfig.json"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build the web app
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    steps:
+      - name: Install the toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git tar gzip xz-utils
+
+      - uses: actions/checkout@v4
+
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          "$HOME/.local/bin/nsh" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Package the web app
+        run: |
+          set -euo pipefail
+          nsh package --target web -o out
+
+          # nsh writes the site to <out>/<Name>/index.html.
+          site=$(dirname "$(find out -name index.html -print -quit)")
+
+          mkdir -p _site/app
+          cp -R "$site"/. _site/app/
+          cp demo/index.html _site/index.html
+
+          ls -la _site _site/app | head -30
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

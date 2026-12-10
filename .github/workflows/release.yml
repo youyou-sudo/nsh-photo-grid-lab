@@ -1,0 +1,291 @@
+name: Release
+
+# Builds the app for every platform nsh packages and publishes the archives to a GitHub Release.
+#
+# - push to master (or main): rebuilds the rolling `nightly` release, tag moved to the pushed commit
+# - Actions → Release → Run workflow: any tag, e.g. v1.0.1 (assets are added to it, or the release is created)
+#
+# Every native target compiles a small release runner with Cargo (that is how nsh embeds the icon and
+# prunes nsh/base to the imports), so each job installs Rust beside nsh itself. Web needs neither.
+
+on:
+  push:
+    branches: [master, main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (default: nightly, which is rebuilt on every push)"
+        required: false
+        default: nightly
+
+permissions:
+  contents: write
+  # Listing the permission at all resets every other scope to none, so keep the one that lets the
+  # release job download the build artifacts.
+  actions: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Linux, web and TUI
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Debian 13 is small and new enough: the nsh Linux build needs glibc 2.39 and GTK 4.14+.
+    container: debian:trixie-slim
+    steps:
+      - name: Install the toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git unzip tar gzip xz-utils \
+            pkg-config build-essential libssl-dev \
+            libgtk-4-dev libpango1.0-dev libgdk-pixbuf-2.0-dev
+
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          "$HOME/.local/bin/nsh" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "NSH_INSTALL_DIR=$HOME/.nsh" >> "$GITHUB_ENV"
+
+      - name: Package the desktop app, the TUI and the web site
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' nsh.json | head -n1)
+          echo "Building version $version"
+
+          nsh package --target linux -o out/linux
+          nsh package --target linux --format deb -o out/linux
+          nsh package --target linux --format rpm -o out/linux
+          nsh package --target tui -o out/tui
+          nsh package --target web -o out/web
+
+          mkdir -p dist
+          mv "$(find out/linux -maxdepth 1 -name '*.tar.gz' -print -quit)" \
+            "dist/nsh-photo-grid-lab-$version-linux-x86_64.tar.gz"
+          mv "$(find out/linux -maxdepth 1 -name '*.deb' -print -quit)" dist/
+          mv "$(find out/linux -maxdepth 1 -name '*.rpm' -print -quit)" dist/
+          mv "$(find out/tui -maxdepth 1 -name '*.tar.gz' -print -quit)" \
+            "dist/nsh-photo-grid-lab-$version-tui-linux-x86_64.tar.gz"
+
+          # nsh writes the site as <out>/<Name>/index.html, so archive the directory that holds it.
+          site=$(dirname "$(find out/web -name index.html -print -quit)")
+          tar czf "dist/nsh-photo-grid-lab-$version-web.tar.gz" -C "$site" .
+
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist
+          if-no-files-found: error
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nsh
+        run: |
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Package the Windows app
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Get-Content nsh.json -Raw | ConvertFrom-Json).version
+          nsh package --target windows -o out/windows
+
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $zip = Get-ChildItem -Path out/windows -Filter *.zip -Recurse | Select-Object -First 1
+          Move-Item $zip.FullName "dist/nsh-photo-grid-lab-$version-windows-x86_64.zip"
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist
+          if-no-files-found: error
+
+  macos:
+    name: macOS, iOS
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          "$HOME/.local/bin/nsh" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Package the Mac app and the iOS apps
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' nsh.json | head -n1)
+
+          # Without --sign nsh writes an unsigned .app for devices and an ad hoc signed one for macOS
+          # and the simulator: enough to run locally and in a simulator, not to install on a device.
+          nsh package --target macos -o out/macos
+          nsh package --target ios -o out/ios
+          nsh package --target ios-simulator -o out/ios-sim
+
+          mkdir -p dist
+          app() { find "$1" -maxdepth 1 -name '*.app' -print -quit; }
+
+          ditto -c -k --sequesterRsrc --keepParent "$(app out/macos)" \
+            "dist/nsh-photo-grid-lab-$version-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$(app out/ios)" \
+            "dist/nsh-photo-grid-lab-$version-ios-unsigned.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$(app out/ios-sim)" \
+            "dist/nsh-photo-grid-lab-$version-ios-simulator.zip"
+
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist
+          if-no-files-found: error
+
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: debian:trixie-slim
+    env:
+      ANDROID_HOME: /root/android-sdk
+      ANDROID_SDK_ROOT: /root/android-sdk
+      JAVA_HOME: /usr/lib/jvm/java-21-openjdk-amd64
+      NDK_VERSION: 27.2.12479018
+    steps:
+      - name: Install the toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git unzip tar gzip xz-utils \
+            pkg-config build-essential libssl-dev openjdk-21-jdk-headless
+
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          "$HOME/.local/bin/nsh" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install the Android SDK, build tools and NDK
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/cmdline-tools"
+          mkdir -p "$tools"
+          curl -fsSL -o /tmp/cmdline-tools.zip \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q /tmp/cmdline-tools.zip -d "$tools"
+          mv "$tools/cmdline-tools" "$tools/latest"
+
+          sdk="$tools/latest/bin"
+          yes | "$sdk/sdkmanager" --licenses > /dev/null || true
+          "$sdk/sdkmanager" --install \
+            "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK_VERSION"
+
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          llvm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          echo "$sdk" >> "$GITHUB_PATH"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$llvm" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+
+          # Cargo's linker and C compiler for each ABI the APK carries, in case the generated runner
+          # crate does not wire them up itself. armv7's NDK wrapper is spelled armv7a-…
+          api=26
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$llvm/aarch64-linux-android$api-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$llvm/aarch64-linux-android$api-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$llvm/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$llvm/armv7a-linux-androideabi$api-clang" >> "$GITHUB_ENV"
+          echo "CC_armv7_linux_androideabi=$llvm/armv7a-linux-androideabi$api-clang" >> "$GITHUB_ENV"
+          echo "AR_armv7_linux_androideabi=$llvm/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$llvm/x86_64-linux-android$api-clang" >> "$GITHUB_ENV"
+          echo "CC_x86_64_linux_android=$llvm/x86_64-linux-android$api-clang" >> "$GITHUB_ENV"
+          echo "AR_x86_64_linux_android=$llvm/llvm-ar" >> "$GITHUB_ENV"
+
+      - name: Package the Android app
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' nsh.json | head -n1)
+
+          # Signed with the debug key; pass --keystore/--key-alias and NSH_KEYSTORE_PASSWORD for a
+          # keystore you own when the APK goes to a store or to users outside your circle.
+          nsh package --target android -o out/android
+
+          mkdir -p dist
+          apk=$(find out/android -name '*.apk' -print -quit)
+          cp "$apk" "dist/nsh-photo-grid-lab-$version-android.apk"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-android
+          path: dist
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    needs: [linux, windows, macos, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Upload the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || 'nightly' }}
+        run: |
+          set -euo pipefail
+          ls -la dist
+
+          if [ "$TAG" = "nightly" ]; then
+            # Rolling release: the tag follows master, so delete it and build it again at this commit.
+            gh release delete "$TAG" --cleanup-tag --yes || true
+            gh release create "$TAG" --target "$GITHUB_SHA" --prerelease \
+              --title "Nightly build" --generate-notes
+          elif ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes
+          fi
+
+          gh release upload "$TAG" dist/* --clobber
+          gh release view "$TAG" --json url -q .url
