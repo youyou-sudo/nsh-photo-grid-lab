@@ -41,4 +41,4 @@ cargo new --lib ext/<name>
 nsh add --path ext/<name>
 ```
 
-在 `lib.rs` 里用 `registry.register::<…>()` / `.module::<…>()` / `.class::<…>()` 分别注册组件 / 模块 / 类，首次构建会生成 `.nsh/types/<name>.d.ts`，TSX 即可 `import` 使用。新建的 crate 里写上 `nsh-core` / `nsh-base` 依赖，版本与 `nsh` CLI 对齐（当前 0.8.x）。仓库里没有 package.json / npm。
+在 `lib.rs` 里用 `registry.register::<…>()` / `.module::<…>()` / `.class::<…>()` 分别注册组件 / 模块 / 类，首次构建会生成 `.nsh/types/<name>.d.ts`，TSX 即可 `import` 使用。新建的 crate 里写上 `nsh-core` / `nsh-base` 依赖，版本与 `nsh` CLI 对齐（当前 0.9.x）。仓库里没有 package.json / npm。
