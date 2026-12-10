@@ -143,30 +143,31 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "NSH_VERSION=$("$HOME/.local/bin/nsh" --version | awk '{print $2}')" >> "$GITHUB_ENV"
 
-      # This job compiles a release runner for macOS, iOS and the simulator, one after another:
-      # the cache is what keeps a nightly under five minutes once the first run has warmed it.
+      # This job compiles a release runner for macOS, iOS and the simulator, one after another, and
+      # nsh's cargo keeps every compiled dependency in ~/.cargo/targets (a shared store: --target-dir
+      # and CARGO_TARGET_DIR are ignored), so that directory is the one worth caching.
       - name: Cache the Rust build
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
-            ~/.cargo/git
-            .nsh/rust/target
-          key: ${{ runner.os }}-nsh-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json', 'nsh.lock') }}
+            ~/.cargo/targets
+          key: ${{ runner.os }}-cargo-${{ env.NSH_VERSION }}
           restore-keys: |
-            ${{ runner.os }}-nsh-${{ env.NSH_VERSION }}-
-            ${{ runner.os }}-nsh-
+            ${{ runner.os }}-cargo-
 
       - name: Package the Mac app and the iOS apps
         run: |
           set -euo pipefail
           version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' nsh.json | head -n1)
+          echo "cargo store before: $(du -sh "$HOME/.cargo/targets" 2>/dev/null | cut -f1)"
 
           # Without --sign nsh writes an unsigned .app for devices and an ad hoc signed one for macOS
           # and the simulator: enough to run locally and in a simulator, not to install on a device.
           nsh package --target macos -o out/macos
           nsh package --target ios -o out/ios
           nsh package --target ios-simulator -o out/ios-sim
+          echo "cargo store after: $(du -sh "$HOME/.cargo/targets" 2>/dev/null | cut -f1)"
 
           mkdir -p dist
           app() { find "$1" -maxdepth 1 -name '*.app' -print -quit; }
