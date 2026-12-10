@@ -3,7 +3,8 @@
 import { expect, open, test } from "nsh/test";
 import { computeFrame, type Frame, type Tile } from "./frame";
 import { createState, type GridState } from "./state";
-import { layout, maxScroll, geometry, pitchFor, restsAtTop } from "./layout";
+import { layout, maxScroll, geometry, pitchFor, dropFor, dropsFor, planeScale, Z_EPS } from "./layout";
+import { clampPanX, hasHiddenLeading, shouldRestoreAtTop } from "./engine";
 import { LEVELS, gapFor } from "./constants";
 import { loadPhotos, photos, prefix, formatDate, assets, thumbAssets } from "./photos";
 
@@ -21,7 +22,7 @@ test("level 1 is a tightly packed three-column mosaic", async () => {
   const W = 440;
   const H = 700;
   const s = ready(W, H, 1);
-  s.scroll = layout(216, 1, W, s.pads).y;
+  s.scroll = layout(216, 1, W, s.drops).y;
   const frame = computeFrame(s, 0);
 
   const pitch = (W + gapFor(3)) / 3;
@@ -80,10 +81,10 @@ test("the anchored crossfade pins both mosaics to the same photograph", async ()
   const H = 700;
   const s = ready(W, H, 1.5);
   const point = { x: W * 0.5, y: H * 0.44 };
-  // Align level 2 (5 cols) so anchor 40 sits in the center column, matching beginZoom.
-  s.pads[2] = 2;
+  // Drop level 2's first three records so anchor 40 lands in column 2, matching beginZoom.
+  s.drops[2] = 3;
   s.anchor = { index: 40, u: 0.5, v: 0.5, point };
-  const p = geometry(40, 1.5, W, s.pads);
+  const p = geometry(40, 1.5, W, s.drops);
   s.scroll = p.y + 0.5 * p.h - point.y;
   const frame = computeFrame(s, 0);
 
@@ -106,7 +107,7 @@ test("the anchored crossfade pins both mosaics to the same photograph", async ()
   const targetPitch = 0.5 * (pitchFor(1, W) + pitchFor(2, W));
   let rectOffset = 0;
   for (const plane of frame.planes) {
-    const box = layout(40, plane.level, W, s.pads);
+    const box = layout(40, plane.level, W, s.drops);
     expect(Math.abs(pitchFor(plane.level, W) * plane.sx - targetPitch)).toBeLessThan(1e-6);
     expect(Math.abs(pitchFor(plane.level, W) * plane.sy - targetPitch)).toBeLessThan(1e-6);
 
@@ -202,7 +203,7 @@ test("the HUD dates records from 2026-10-08 backwards", async () => {
   expect(formatDate(216, "zh")).toBe("2026年9月26日");
   // The initial scroll targets record 216, which is what the HUD reads first.
   const s = ready(440, 700, 1);
-  s.scroll = layout(216, 1, 440, s.pads).y;
+  s.scroll = layout(216, 1, 440, s.drops).y;
   const frame = computeFrame(s, 0);
   expect(formatDate(frame.dateIndex, "zh")).toBe("2026年9月26日");
 });
@@ -214,7 +215,7 @@ test("maxScroll matches the level's packed height", async () => {
   const s = ready(W, H, 1);
   const pitch = (W + gapFor(3)) / 3;
   const expected = Math.ceil(864 / 3) * pitch - gapFor(3) - H;
-  expect(Math.abs(maxScroll(W, H, 1, s.pads) - expected)).toBeLessThan(1e-6);
+  expect(Math.abs(maxScroll(W, H, 1, s.drops) - expected)).toBeLessThan(1e-6);
   expect(prefix.length).toBe(865);
   expect(photos.length).toBe(864);
 });
@@ -230,7 +231,7 @@ test("tiles keep a stable identity while the visible window slides", async () =>
     const s = ready(W, H, 1.5);
     const point = { x: W * 0.5, y: H * 0.44 };
     s.anchor = { index: 40, u: 0.5, v: 0.5, point };
-    const p = geometry(40, 1.5, W, s.pads);
+    const p = geometry(40, 1.5, W, s.drops);
     s.scroll = p.y + 0.5 * p.h - point.y + shift;
     return computeFrame(s, 0);
   };
@@ -241,9 +242,9 @@ test("tiles keep a stable identity while the visible window slides", async () =>
   expect(first.planes.length).toBe(3);
   expect(second.planes.length).toBe(3);
 
-  // The key names the cell alone: the level, then the record of a single column
-  // or the row and column of a grid. No per-frame geometry can appear in it.
-  const keyShape = /^L[0-4]:(i\d+|r-?\d+:c-?\d+)$/;
+  // The key names the record alone: the level and its record index. No per-frame
+  // geometry and no cell can appear in it, so a reflow cannot renumber it either.
+  const keyShape = /^L[0-4]:i\d+$/;
   let shared = 0;
   for (const plane of first.planes) {
     const twin = second.planes.find((pl) => pl.level === plane.level);
@@ -293,8 +294,8 @@ test("anchor stays pinned near integer zoom boundaries without jumping", async (
   for (const z of samples) {
     const s = ready(W, H, z);
     s.anchor = { index: anchorIndex, u: 0.5, v, point };
-    const p = geometry(anchorIndex, z, W, s.pads);
-    s.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s.pads), p.y + v * p.h - point.y));
+    const p = geometry(anchorIndex, z, W, s.drops);
+    s.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s.drops), p.y + v * p.h - point.y));
     const frame = computeFrame(s, 0);
 
     // The anchor's visual center Y (top + v * height) must remain at point.y across the boundary.
@@ -306,36 +307,31 @@ test("anchor stays pinned near integer zoom boundaries without jumping", async (
   }
 });
 
-test("a pad leaves the top row ragged until the grid rests at the top", async () => {
+test("a drop hides the leading records, so the grid starts at the first visible one", async () => {
   await loadPhotos();
   const W = 440;
   const H = 700;
   const s = ready(W, H, 3);
-  s.pads[3] = 3;
+  s.drops[3] = 3;
   s.scroll = 0;
 
-  // The pad starts the first record three columns in, so those cells draw nothing.
+  // Subtraction, not a blank pad: records 0..2 are gone at this level, so the top
+  // row opens with record 3 in column 0 and stays full to its right edge.
   // The plane also keeps tiles just off the edges, so look at the row's rects
   // inside the viewport: that is what the eye sees as the first row.
   const visibleTopRow = (f: Frame) => f.rects.filter((r) => r.y === 0 && r.x >= 0 && r.x + r.w <= W + 0.001);
   const pitch = (W + gapFor(LEVELS[3])) / LEVELS[3];
-  const ragged = computeFrame(s, 0);
-  const topRow = visibleTopRow(ragged);
-  expect(topRow.length).toBe(LEVELS[3] - 3);
-  expect(topRow[0].index).toBe(0);
-  expect(Math.abs(topRow[0].x - 3 * pitch)).toBeLessThan(1e-6);
+  const dropped = computeFrame(s, 0);
+  const topRow = visibleTopRow(dropped);
+  expect(topRow.length).toBe(LEVELS[3]);
+  expect(topRow[0].index).toBe(3);
+  expect(Math.abs(topRow[0].x)).toBeLessThan(1e-6);
+  for (const hidden of [0, 1, 2]) {
+    expect(dropped.rects.some((r) => r.index === hidden)).toBe(false);
+  }
 
-  // Every way of reaching the top asks the same question, and only at rest.
-  expect(restsAtTop(3, 0, false)).toBe(true);
-  expect(restsAtTop(3, 0.4, false)).toBe(true);
-  expect(restsAtTop(3, 1, false)).toBe(false);
-  expect(restsAtTop(3, 0, true)).toBe(false);
-  expect(restsAtTop(2.5, 0, false)).toBe(false);
-  expect(restsAtTop(0, 0, false)).toBe(true);
-  expect(restsAtTop(4, 0, false)).toBe(true);
-
-  // With the pad dropped the first row is full again, record 0 in column 0.
-  s.pads[3] = 0;
+  // With nothing dropped the first row starts at record 0.
+  s.drops[3] = 0;
   const full = computeFrame(s, 0);
   const firstRow = visibleTopRow(full);
   expect(firstRow.length).toBe(LEVELS[3]);
@@ -351,8 +347,8 @@ test("pinch keeps plane container dimensions bit-identical and skips invisible c
   const frameAt = (z: number) => {
     const s = ready(W, H, z);
     s.anchor = { index: 200, u: 0.5, v: 0.5, point };
-    const p = geometry(200, z, W, s.pads);
-    s.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s.pads), p.y + 0.5 * p.h - point.y));
+    const p = geometry(200, z, W, s.drops);
+    s.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s.drops), p.y + 0.5 * p.h - point.y));
     return computeFrame(s, 0);
   };
 
@@ -402,9 +398,33 @@ test("pinch clamps left, right, and top edges without duplicate wrapped tiles", 
       const s = ready(W, H, z);
       s.anchor = { index: c.index, u: 0.5, v: 0.5, point: c.point };
       s.panX = c.panX;
-      const p = geometry(c.index, z, W, s.pads);
-      s.scroll = c.scroll ?? Math.max(0, Math.min(maxScroll(W, H, z, s.pads), p.y + 0.5 * p.h - c.point.y));
+      const p = geometry(c.index, z, W, s.drops);
+      s.scroll = c.scroll ?? Math.max(0, Math.min(maxScroll(W, H, z, s.drops), p.y + 0.5 * p.h - c.point.y));
       const frame = computeFrame(s, 0);
+
+      // Horizontal coverage: the planes' union has to cover [0, W] with no gap. The denser
+      // plane (sx >= 1) is the one that guarantees it, and it still covers [0, W] by
+      // itself. The sparser plane is no longer held inside the viewport on purpose: the
+      // pinch residual is what keeps the anchored photograph under the finger, and the
+      // strip the sparser plane slides out of shows the opaque denser plane underneath —
+      // the crossfade in progress — so there is no gap and nothing wraps either.
+      const spans = frame.planes
+        .filter((pl) => pl.opacity > 0)
+        .map((pl) => {
+          const start = pl.left + pl.offsetX;
+          // Only the part of a plane that lands on screen can cover it.
+          return { start: Math.max(0, start), end: Math.min(W, start + W * pl.sx) };
+        })
+        .filter((span) => span.end - span.start > 1e-6)
+        .sort((left, right) => left.start - right.start);
+      expect(spans.length).toBeGreaterThan(0);
+      expect(spans[0].start).toBeLessThanOrEqual(1e-5);
+      let coveredTo = spans[0].end;
+      for (let i = 1; i < spans.length; i++) {
+        expect(spans[i].start).toBeLessThanOrEqual(coveredTo + 1e-5);
+        coveredTo = Math.max(coveredTo, spans[i].end);
+      }
+      expect(coveredTo).toBeGreaterThanOrEqual(W - 1e-5);
 
       for (const pl of frame.planes) {
         const cols = LEVELS[pl.level];
@@ -414,13 +434,10 @@ test("pinch clamps left, right, and top edges without duplicate wrapped tiles", 
         const ty = pl.top + pl.offsetY;
         const pw = W * pl.sx;
 
-        // Horizontal bounds: wider planes cover [0, W]; narrower planes stay inside [0, W].
+        // A plane at least as wide as the viewport covers it with no side gap.
         if (pw >= W) {
           expect(tx).toBeLessThanOrEqual(1e-5);
           expect(tx + pw).toBeGreaterThanOrEqual(W - 1e-5);
-        } else {
-          expect(tx).toBeGreaterThanOrEqual(-1e-5);
-          expect(tx + pw).toBeLessThanOrEqual(W + 1e-5);
         }
 
         // Top edge never pulls down below y = 0 during pinch.
@@ -476,8 +493,8 @@ test("zoom promotes planes immediately and keeps bottom layer opaque while only 
     const s = ready(W, H, z);
     s.anchor = { index: 200, u: 0.5, v: 0.5, point };
     s.zoomSession = { start: Math.floor(z), kind: "gesture" };
-    const p = geometry(200, z, W, s.pads);
-    s.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s.pads), p.y + 0.5 * p.h - point.y));
+    const p = geometry(200, z, W, s.drops);
+    s.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s.drops), p.y + 0.5 * p.h - point.y));
     const frame = computeFrame(s, 0);
 
     for (const pl of frame.planes) {
@@ -496,6 +513,27 @@ test("zoom promotes planes immediately and keeps bottom layer opaque while only 
   }
 });
 
+/**
+ * The panX the engine would be holding for a pinch that keeps record point (index, u)
+ * at pivotX: the raw residual, bounded so the denser planeB still covers [0, W]. This is
+ * engine.ts clampPanX() — the test cannot import it, so it states the same rule: only
+ * planeB's coverage binds.
+ */
+function heldPanX(pivotX: number, index: number, u: number, z: number, W: number, drops: readonly number[]): number {
+  const a = Math.floor(z);
+  const b = Math.min(a + 1, LEVELS.length - 1);
+  const t = z - a;
+  if (t <= Z_EPS || t >= 1 - Z_EPS || a === b) return 0;
+  const p = geometry(index, z, W, drops);
+  const f = layout(index, b, W, drops);
+  const { sx } = planeScale(b, a, b, t, W, p, f);
+  const lo = W - W * sx + f.x * sx - p.x;
+  const hi = f.x * sx - p.x;
+  if (lo <= hi) return Math.max(lo, Math.min(hi, pivotX - (p.x + u * p.w)));
+  // lo > hi only at the numerical boundary of sxB < 1, where nothing can cover.
+  return hi;
+}
+
 test("9 <-> 13 crossfade keeps grid lines pitch-aligned across the entire viewport", async () => {
   await loadPhotos();
   const W = 412;
@@ -503,8 +541,8 @@ test("9 <-> 13 crossfade keeps grid lines pitch-aligned across the entire viewpo
   const point = { x: W * 0.5, y: H * 0.44 };
   const s = ready(W, H, 3.5);
   s.anchor = { index: 200, u: 0.5, v: 0.5, point };
-  const p = geometry(200, 3.5, W, s.pads);
-  s.scroll = Math.max(0, Math.min(maxScroll(W, H, 3.5, s.pads), p.y + 0.5 * p.h - point.y));
+  const p = geometry(200, 3.5, W, s.drops);
+  s.scroll = Math.max(0, Math.min(maxScroll(W, H, 3.5, s.drops), p.y + 0.5 * p.h - point.y));
   const frame = computeFrame(s, 0);
 
   const plane9 = frame.planes.find((pl) => pl.level === 3)!;
@@ -517,13 +555,22 @@ test("9 <-> 13 crossfade keeps grid lines pitch-aligned across the entire viewpo
   expect(Math.abs(stride9 - stride13)).toBeLessThan(1e-6);
 
   // Even for off-center pinches, vertical grid lines stay exact integer strides apart.
+  // The state below is the one a pinch actually produces: the level drops come from the
+  // pinch point, and panX is the residual the column grid cannot absorb, bounded so the
+  // denser planeB still covers [0, W] (engine.ts clampPanX). An out-of-range panX is not
+  // a frame the engine can produce — computeFrame() would clamp planeB on its own, and
+  // with planeA no longer held inside the viewport the two planes would part company. The
+  // old fixture set panX = 0 in states that needed a clamp, and planeA was clamped back
+  // along with planeB, which is the only reason the two grid offsets matched.
   for (const frac of [0.25, 0.37, 0.5, 0.68]) {
     for (const z of [1.5, 2.5, 3.5]) {
       const s2 = ready(W, H, z);
       const pt = { x: W * frac, y: H * 0.44 };
-      s2.anchor = { index: 200, u: 0.5, v: 0.5, point: pt, pivotX: pt.x };
-      const p2 = geometry(200, z, W, s2.pads);
-      s2.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s2.pads), p2.y + 0.5 * p2.h - pt.y));
+      s2.anchor = { index: 200, u: 0.5, v: 0.5, point: pt };
+      s2.drops = dropsFor(200, 0.5, pt.x, W);
+      const p2 = geometry(200, z, W, s2.drops);
+      s2.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s2.drops), p2.y + 0.5 * p2.h - pt.y));
+      s2.panX = heldPanX(pt.x, 200, 0.5, z, W, s2.drops);
       const f2 = computeFrame(s2, 0);
       const visible = f2.planes.filter((pl) => pl.opacity > 0);
       expect(visible.length).toBe(2);
@@ -532,6 +579,269 @@ test("9 <-> 13 crossfade keeps grid lines pitch-aligned across the entire viewpo
       const stride = pitchFor(visible[0].level, W) * visible[0].sx;
       const colsApart = (txA - txB) / stride;
       expect(Math.abs(colsApart - Math.round(colsApart))).toBeLessThan(1e-5);
+    }
+  }
+});
+
+test("drops pin the anchored point to the pinch center at every level", async () => {
+  await loadPhotos();
+  const W = 440;
+
+  // Every level, every kind of pick: the anchored point is what the pinch holds.
+  // The record has to be past the first row of the densest level (12 cells), or the
+  // column it can be pinned to is limited by how few records precede it.
+  for (const index of [40, 216, 300, 863]) {
+    for (const u of [0.1, 0.5, 0.9]) {
+      for (const pivotX of [W * 0.2, W * 0.5, W * 0.83]) {
+        const drops = dropsFor(index, u, pivotX, W);
+        expect(drops.length).toBe(LEVELS.length);
+
+        for (let level = 0; level < LEVELS.length; level++) {
+          const c = LEVELS[level];
+          const drop = drops[level];
+          // (a) a subtraction: fewer than one row, and the anchor is never hidden.
+          expect(drop).toBe(dropFor(index, u, pivotX, level, W));
+          if (c === 1) expect(drop).toBe(0);
+          else expect(drop).toBeLessThan(c);
+          expect(drop).toBeLessThanOrEqual(index);
+          expect(drop).toBeGreaterThanOrEqual(0);
+
+          // (b) the anchored point lands within half a pitch of the pinch center.
+          // The single-column level is the exception: its tiles span the whole width,
+          // so the drops are 0 and no cell boundary can move it.
+          const pitch = pitchFor(level, W);
+          const box = layout(index, level, W, drops);
+          if (c === 1) {
+            expect(box.x).toBe(0);
+            expect(box.w).toBe(W);
+          } else {
+            expect(box.w).toBe(pitch - gapFor(c));
+            expect(Math.abs(box.x + u * box.w - pivotX)).toBeLessThan(pitch * 0.5 + 1e-9);
+          }
+
+          // (c) the anchor itself is a cell of that level, never a hidden record.
+          const cell = index - drop;
+          expect(cell).toBeGreaterThanOrEqual(0);
+          if (c > 1) expect(Math.floor(cell / c)).toBe(Math.round(box.y / pitch));
+        }
+      }
+    }
+  }
+});
+
+test("the anchored photograph stays under the pinch center while morphing", async () => {
+  await loadPhotos();
+  const W = 440;
+  const H = 700;
+
+  let checked = 0;
+  for (const z of [1.5, 2.5, 3.5]) {
+    for (const index of [40, 300]) {
+      for (const u of [0.25, 0.6]) {
+        const point = { x: W * 0.31, y: H * 0.44 };
+        const v = 0.5;
+        const s = ready(W, H, z);
+        s.anchor = { index, u, v, point };
+        s.drops = dropsFor(index, u, point.x, W);
+        const p = geometry(index, z, W, s.drops);
+        const wanted = p.y + v * p.h - point.y;
+        // A scroll clamped at the top or the bottom moves the photograph by design:
+        // that is the list edge, not a pinch that failed to hold its anchor.
+        if (wanted < 0 || wanted > maxScroll(W, H, z, s.drops)) continue;
+        s.scroll = wanted;
+        // applyZoom pins the residual horizontally the same way.
+        s.panX = point.x - (p.x + u * p.w);
+        const frame = computeFrame(s, 0);
+
+        // The focal overlay is the anchored photograph, drawn last at its own rect.
+        // It is left undrawn when a plane had to be clamped to cover the viewport (a
+        // narrow plane pinned against a side edge), because then the two mosaics no
+        // longer agree on where the photograph is: such a frame is skipped, as the
+        // clamp - not the pinning - decided where the photograph goes.
+        const drawn = frame.focal;
+        if (!drawn) continue;
+        expect(drawn.index).toBe(index);
+        expect(Math.abs(drawn.x + u * drawn.w - point.x)).toBeLessThan(1);
+        expect(Math.abs(drawn.y + v * drawn.h - point.y)).toBeLessThan(1);
+        checked++;
+      }
+    }
+  }
+  // Most of these pinches hold; the ones that did not were clamped at an edge.
+  expect(checked).toBeGreaterThan(4);
+});
+
+test("a reflow keeps the records that are already on screen", async () => {
+  await loadPhotos();
+  const W = 440;
+  const H = 700;
+  const s = ready(W, H, 2);
+  s.scroll = 1200;
+
+  s.drops[2] = 0;
+  const before = computeFrame(s, 0);
+  s.drops[2] = 3;
+  const after = computeFrame(s, 0);
+
+  // A key names the record, not the cell it sits in, so a record that both frames draw
+  // keeps its key across the reflow. The view keyed by it is reused, and with it the
+  // photograph already loaded into it: only the records the drop hid must be built.
+  const beforeTiles = new Map<number, Tile>();
+  for (const plane of before.planes) for (const tile of plane.tiles) beforeTiles.set(tile.index, tile);
+  const afterTiles = new Map<number, Tile>();
+  for (const plane of after.planes) for (const tile of plane.tiles) afterTiles.set(tile.index, tile);
+
+  const shared: number[] = [];
+  for (const [index, tile] of afterTiles) {
+    const old = beforeTiles.get(index);
+    if (!old) continue;
+    shared.push(index);
+    expect(old.key).toBe(tile.key);
+    expect(old.key).toBe("L2:i" + index);
+  }
+  expect(shared.length).toBeGreaterThan(10);
+
+  // The reflow really happened: the records that stayed on screen kept their key
+  // while moving to a different cell, which is what lets the view (and its image)
+  // be reused instead of rebuilt.
+  let moved = 0;
+  for (const index of shared) {
+    const old = beforeTiles.get(index)!;
+    const next = afterTiles.get(index)!;
+    if (old.left !== next.left || old.top !== next.top) moved++;
+  }
+  expect(moved).toBeGreaterThan(0);
+});
+
+test("scrolling upward to the top deterministically restores only the current level's hidden photos", async () => {
+  await loadPhotos();
+  const dropped = [0, 2, 0, 4, 0];
+
+  // Nothing hidden anywhere: never restores.
+  expect(hasHiddenLeading([0, 0, 0, 0, 0], 1)).toBe(false);
+  expect(shouldRestoreAtTop([0, 0, 0, 0, 0], 1, 0, -800)).toBe(false);
+
+  // Current level has 0 hidden even if other levels had drops: never restores.
+  expect(hasHiddenLeading(dropped, 2)).toBe(false);
+  expect(shouldRestoreAtTop(dropped, 2, 0, -800)).toBe(false);
+  expect(shouldRestoreAtTop(dropped, 0, 0, -800)).toBe(false);
+
+  // Not at the top: never restores mid-list.
+  expect(hasHiddenLeading(dropped, 3)).toBe(true);
+  expect(shouldRestoreAtTop(dropped, 3, 0.5, -800)).toBe(false);
+
+  // Scrolling downward or stationary at top: never restores.
+  expect(shouldRestoreAtTop(dropped, 3, 0, 0)).toBe(false);
+  expect(shouldRestoreAtTop(dropped, 3, 0, 12)).toBe(false);
+  expect(shouldRestoreAtTop(dropped, 3, 0, 800)).toBe(false);
+
+  // Scrolling upward at/past the top restores regardless of speed (slow drag or fast fling).
+  expect(shouldRestoreAtTop(dropped, 3, 0, -1)).toBe(true);
+  expect(shouldRestoreAtTop(dropped, 3, -5, -10)).toBe(true);
+  expect(shouldRestoreAtTop(dropped, 3, 0, -800)).toBe(true);
+});
+
+test("clampPanX tapers smoothly to 0 near both integer ends (e.g. 9 -> 5 cols) with no horizontal snap", async () => {
+  await loadPhotos();
+  const W = 412;
+  const anchorIndex = 200;
+  const pivotX = W * 0.62;
+  const drops = dropsFor(anchorIndex, 0.5, pivotX, W);
+
+  // Crossing from 9 cols (z=3) down to 5 cols (z=2): panX must approach 0 smoothly near z=2
+  // so planeA never teleports horizontally when landing on z=2.
+  const panAt215 = clampPanX(28, anchorIndex, 2.15, W, drops);
+  const panAt206 = clampPanX(28, anchorIndex, 2.06, W, drops);
+  const panAt202 = clampPanX(28, anchorIndex, 2.02, W, drops);
+  const panAt200 = clampPanX(28, anchorIndex, 2.0, W, drops);
+  expect(Math.abs(panAt206)).toBeLessThan(Math.abs(panAt215));
+  expect(Math.abs(panAt202)).toBeLessThan(Math.abs(panAt206));
+  expect(Math.abs(panAt202)).toBeLessThan(3);
+  expect(panAt200).toBe(0);
+});
+
+test("zooming in across all levels never leaves blank gaps in the viewport", async () => {
+  await loadPhotos();
+  const W = 412;
+  const H = 860;
+  const anchors = [
+    { index: 0, point: { x: 40, y: 60 } },
+    { index: 200, point: { x: W * 0.5, y: H * 0.44 } },
+    { index: 200, point: { x: W * 0.82, y: H * 0.35 } },
+    { index: 860, point: { x: W * 0.5, y: H * 0.7 } },
+  ];
+
+  // Sweep from 13 cols (z=4) all the way down to 1 col (z=0), simulating rapid zoom-in.
+  const zs = [4, 3.85, 3.5, 3.15, 3, 2.85, 2.5, 2.15, 2, 1.85, 1.5, 1.15, 1, 0.85, 0.5, 0.15, 0];
+  for (const a of anchors) {
+    const drops = dropsFor(a.index, 0.5, a.point.x, W);
+    for (const z of zs) {
+      const s = ready(W, H, z);
+      s.drops = drops;
+      s.anchor = { index: a.index, u: 0.5, v: 0.5, point: a.point };
+      const p = geometry(a.index, z, W, drops);
+      s.scroll = Math.max(0, Math.min(maxScroll(W, H, z, drops), p.y + 0.5 * p.h - a.point.y));
+      s.panX = heldPanX(a.point.x, a.index, 0.5, z, W, drops);
+      const frame = computeFrame(s, 0);
+
+      // The bottom opaque visible plane must have drawn tiles covering the entire [0, W] x [0, H] viewport.
+      const base = frame.planes.find((pl) => pl.opacity === 1)!;
+      expect(base).not.toBe(undefined);
+      const tx = base.left + base.offsetX;
+      const ty = base.top + base.offsetY;
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const tile of base.tiles) {
+        const x0 = tx + tile.left * base.sx;
+        const y0 = ty + tile.top * base.sy;
+        minX = Math.min(minX, x0);
+        maxX = Math.max(maxX, x0 + tile.width * base.sx);
+        minY = Math.min(minY, y0);
+        maxY = Math.max(maxY, y0 + tile.height * base.sy);
+      }
+      expect(minX).toBeLessThanOrEqual(1);
+      expect(maxX).toBeGreaterThanOrEqual(W - 1);
+      expect(minY).toBeLessThanOrEqual(1);
+      expect(maxY).toBeGreaterThanOrEqual(H - 1);
+    }
+  }
+});
+
+test("pinch crossfade only fades tiles that belong to the target level's settled screen", async () => {
+  await loadPhotos();
+  const W = 412;
+  const H = 860;
+  const point = { x: W * 0.5, y: H * 0.44 };
+  const anchorIndex = 200;
+  const drops = dropsFor(anchorIndex, 0.5, point.x, W);
+
+  for (const levelA of [0, 1, 2, 3]) {
+    // Compute the exact set of photo indices visible on levelA's settled screen.
+    const settled = ready(W, H, levelA);
+    settled.drops = drops;
+    const g = layout(anchorIndex, levelA, W, drops);
+    settled.scroll = Math.max(0, Math.min(maxScroll(W, H, levelA, drops), g.y + 0.5 * g.h - point.y));
+    const settledFrame = computeFrame(settled, 0);
+    const settledIndices = new Set(settledFrame.planes[0].tiles.map((t) => t.index));
+
+    // At any fractional zoom in (levelA, levelA + 1), every tile on the fading planeA
+    // must belong to levelA's settled screen (no off-screen tiles created or faded).
+    for (const frac of [0.2, 0.5, 0.85]) {
+      const z = levelA + frac;
+      const morph = ready(W, H, z);
+      morph.drops = drops;
+      morph.anchor = { index: anchorIndex, u: 0.5, v: 0.5, point };
+      const p = geometry(anchorIndex, z, W, drops);
+      morph.scroll = Math.max(0, Math.min(maxScroll(W, H, z, drops), p.y + 0.5 * p.h - point.y));
+      const morphFrame = computeFrame(morph, 0);
+      const planeA = morphFrame.planes.find((pl) => pl.level === levelA && pl.opacity > 0);
+      expect(planeA).not.toBe(undefined);
+      for (const tile of planeA!.tiles) {
+        expect(settledIndices.has(tile.index)).toBe(true);
+      }
+      expect(planeA!.tiles.length).toBeLessThanOrEqual(settledIndices.size);
     }
   }
 });

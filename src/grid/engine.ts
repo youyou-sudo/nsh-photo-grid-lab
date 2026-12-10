@@ -5,7 +5,7 @@ import type { GestureResponderEvent, KeyEvent, PinchEvent, ViewRef, WheelEvent }
 import { COUNT, LEVELS, clamp, mix } from "./constants";
 import { computeFrame, hitTest, tilesHeldBack, type Frame } from "./frame";
 import { hasPendingTierUpgrades, setAllowTierUpgrades } from "./Grid";
-import { Z_EPS, geometry, layout, lowerBound, maxScroll, pitchFor, planeScale } from "./layout";
+import { Z_EPS, dropsFor, geometry, layout, lowerBound, maxScroll, pitchFor, planeScale } from "./layout";
 import {
   HIGH_WATERMARK_BYTES,
   IDLE_SWEEP_DELAY_MS,
@@ -121,18 +121,21 @@ function sleep(ms: number): Promise<void> {
 }
 
 function maxScrollNow(z = state.z): number {
-  return maxScroll(state.W, state.H, z, state.pads);
+  return maxScroll(state.W, state.H, z, state.drops);
 }
 
 /** Whether state changed since the last publish (lets VSync stay armed during a still touch without re-publishing). */
 let frameDirty = true;
-/** Cached maxScroll for the active single-finger drag (z/W/H/pads never change mid-drag). */
+/** Cached maxScroll for the active single-finger drag (z/W/H/drops never change mid-drag). */
 let dragMaxScroll = 0;
 /** Coalesced pinch move target, applied once per VSync inside tick() instead of at 240Hz. */
 let pendingPinchZ = 0;
 let pendingPinchX = 0;
 let pendingPinchY = 0;
 let hasPendingPinch = false;
+/** Coalesced slider drag target, applied once per VSync inside tick() instead of at 240Hz. */
+let pendingRangeZ = 0;
+let hasPendingRange = false;
 
 /** Minimum duration (seconds) for a full 0 <-> 1 crossfade so rapid pinches never flicker. */
 const FADE_DURATION_S = 0.18;
@@ -183,6 +186,31 @@ export function isHighSpeedPinch(phase: InteractionPhase, zoomVelocity: number):
   return phase === "pinching" && Math.abs(zoomVelocity) > HIGH_PINCH_VELOCITY;
 }
 
+/** Pure helper: true when the current settled level still hides leading photos from the last zoom. */
+export function hasHiddenLeading(drops: readonly number[], level: number): boolean {
+  return level >= 0 && level < drops.length && drops[level] > 0;
+}
+
+/**
+ * Pure helper: whether scrolling upward into/at the top (`scroll <= 0`, `scrollDelta < 0`)
+ * should restore the leading photos hidden to keep the previous pinch centered.
+ *
+ * Triggers deterministically regardless of scroll speed (fast fling, slow drag,
+ * wheel, or keyboard) whenever the current level actually has hidden leading photos.
+ * Once restored, `drops` is zeroed so subsequent upward scrolls never update the list
+ * again until a later zoom hides photos.
+ */
+export function shouldRestoreAtTop(
+  drops: readonly number[],
+  level: number,
+  scroll: number,
+  scrollDelta: number,
+): boolean {
+  if (scroll > 0) return false;
+  if (scrollDelta >= 0) return false;
+  return hasHiddenLeading(drops, level);
+}
+
 /**
  * Builds center-first heavy-tier decode requests for `level` around `(scroll, W, H)`:
  * visible center tiles first, then visible edge tiles, then +/-1 page preload tiles.
@@ -192,7 +220,7 @@ export function buildCenterFirstRequests(
   scroll: number,
   W: number,
   H: number,
-  pads: readonly number[],
+  drops: readonly number[],
 ): TierLoadRequest[] {
   const tier = tierForLevel(level);
   if (tier > TIER_M) return [];
@@ -207,23 +235,23 @@ export function buildCenterFirstRequests(
     const start = Math.max(0, lowerBound(y0, W));
     const end = Math.min(COUNT, lowerBound(y1, W) + 2);
     for (let i = start; i < end; i++) {
-      const box = layout(i, 0, W, pads);
+      const box = layout(i, 0, W, drops);
       const dy = (box.y + box.h * 0.5) - cy;
       out.push({ photoIndex: i, tier, dist: Math.abs(dy) });
     }
   } else {
     const pitch = pitchFor(level, W);
-    const pad = pads[level];
-    const maxRow = Math.ceil((COUNT + pad) / c) - 1;
+    const drop = drops[level];
+    const maxRow = Math.ceil((COUNT - drop) / c) - 1;
     const r0 = Math.max(0, Math.floor(y0 / pitch));
     const r1 = Math.min(maxRow, Math.floor(y1 / pitch));
     for (let row = r0; row <= r1; row++) {
       const rowY = (row + 0.5) * pitch;
       const dy = rowY - cy;
-      const rowBase = row * c - pad;
+      const rowBase = row * c + drop;
       for (let col = 0; col < c; col++) {
         const i = rowBase + col;
-        if (i < 0 || i >= COUNT) continue;
+        if (i >= COUNT) continue;
         const dx = (col + 0.5) * pitch - cx;
         out.push({ photoIndex: i, tier, dist: Math.hypot(dx, dy) });
       }
@@ -291,7 +319,7 @@ function updateDecodeScheduler(phase: InteractionPhase): void {
   schedBucket = bucket;
 
   const epoch = advanceLoadEpoch();
-  const requests = buildCenterFirstRequests(targetLevel, state.scroll, state.W, state.H, state.pads);
+  const requests = buildCenterFirstRequests(targetLevel, state.scroll, state.W, state.H, state.drops);
   if (requests.length > 0) {
     scheduleTierLoads(epoch, requests);
   }
@@ -302,19 +330,20 @@ function publish(now: number, phase: InteractionPhase): void {
   const frame = computeFrame(state, now);
   state.rects = frame.rects;
   const busy = state.zoomSession !== null || state.animation !== null;
-  const pinching = state.pinch !== null;
-  // Freeze text nodes (date HUD and Header density label) during active pinching so no
-  // Text view is reassigned while fingers are moving; everything syncs once settled.
+  const activeZoom = state.pinch !== null || (state.zoomSession !== null && state.zoomSession.kind === "range");
+  // Freeze text nodes (date HUD and Header density label) during active pinching or
+  // slider dragging so no Text view is reassigned/relayed out while fingers are moving;
+  // everything syncs once settled.
   const lang = langSignal();
-  if ((!frame.morphing && !pinching && frame.dateIndex !== dateIndex) || lang !== dateLang) {
+  if ((!frame.morphing && !activeZoom && frame.dateIndex !== dateIndex) || lang !== dateLang) {
     dateIndex = frame.dateIndex;
     dateLang = lang;
     dateText = formatDate(dateIndex, dateLang);
   }
   const previous = hudSignal();
-  const nextColumns = pinching ? previous.columns : frame.columns;
-  const canZoomOut = pinching ? previous.canZoomOut : state.z < 3.995;
-  const canZoomIn = pinching ? previous.canZoomIn : state.z > 0.005;
+  const nextColumns = activeZoom ? previous.columns : frame.columns;
+  const canZoomOut = activeZoom ? previous.canZoomOut : state.z < 3.995;
+  const canZoomIn = activeZoom ? previous.canZoomIn : state.z > 0.005;
   // What the chrome cannot wait for: a new date, a new density, a button that
   // enables itself, the morph that hides the date pill.
   const structural = previous.dateText !== dateText
@@ -418,13 +447,16 @@ function tick(now: number): void {
     hasPendingPinch = false;
     applyZoom(pendingPinchZ, { x: pendingPinchX, y: pendingPinchY });
   }
+  if (hasPendingRange && state.zoomSession && state.zoomSession.kind === "range") {
+    hasPendingRange = false;
+    applyZoom(pendingRangeZ);
+  }
 
   if (state.animation) {
     const a = state.animation;
     const done = now - a.start >= a.duration;
     const p = done ? 1 : ease(clamp((now - a.start) / a.duration, 0, 1));
     applyZoom(done ? a.to : mix(a.from, a.to, p));
-    state.panX *= 1 - p;
     frameDirty = true;
     if (done) {
       state.animation = null;
@@ -455,10 +487,13 @@ function tick(now: number): void {
       const decay = Math.pow(DECELERATION_RATE, dt * 1000);
       state.scroll += coastDistance(fling.v, dt * 1000);
       fling.v *= decay;
-      if (Math.abs(fling.v) < STOP_VELOCITY) {
+      if (Math.abs(fling.v) < STOP_VELOCITY && state.scroll >= 0 && state.scroll <= bounds) {
         fling.v = 0;
         state.fling = null;
       }
+    }
+    if (shouldRestoreAtTop(state.drops, Math.round(state.z), state.scroll, fling.release)) {
+      restoreLeadingPhotos();
     }
   }
 
@@ -484,9 +519,10 @@ function tick(now: number): void {
   }
 
   // Keep rAF continuously armed on every VSync while touch input is actively moving
-  // (within 50 ms of the last touchMove) so gestures stay locked to 120 Hz without
-  // spinning empty frames into Android's BLAST BufferQueue when a finger pauses.
-  const activeTouch = (state.pinch !== null || (state.drag !== null && state.drag.moved))
+  // (within 50 ms of the last touchMove/slider drag) so gestures stay locked to 120 Hz
+  // without spinning empty frames into Android's BLAST BufferQueue when a finger pauses.
+  const activeRange = state.zoomSession !== null && state.zoomSession.kind === "range";
+  const activeTouch = (state.pinch !== null || activeRange || (state.drag !== null && state.drag.moved))
     && (now - lastInputAt < 50);
   if (
     state.animation
@@ -514,28 +550,28 @@ function stopAnimation(normalize = false): void {
   }
   state.fling = null;
   if (normalize && Math.abs(state.z - Math.round(state.z)) > 0.00001) {
-    const p = state.anchor ? geometry(state.anchor.index, state.z, state.W, state.pads) : null;
+    const p = state.anchor ? geometry(state.anchor.index, state.z, state.W, state.drops) : null;
     const focalY = p && state.anchor ? p.y - state.scroll + state.anchor.v * p.h : 0;
     state.z = Math.round(state.z);
     if (state.anchor) {
-      const q = geometry(state.anchor.index, state.z, state.W, state.pads);
+      const q = geometry(state.anchor.index, state.z, state.W, state.drops);
       state.scroll = clamp(q.y + state.anchor.v * q.h - focalY, 0, maxScrollNow());
     }
     state.panX = 0;
     state.zoomSession = null;
+    normalizeSettledDrops(state.z);
     requestFrame();
   }
 }
 
 function makeAnchor(point: Point) {
   const hit = hitTest(state.rects, point.x, point.y);
-  if (!hit) return { index: 0, u: 0.5, v: 0.5, point, pivotX: point.x };
+  if (!hit) return { index: 0, u: 0.5, v: 0.5, point };
   return {
     index: hit.index,
     u: clamp((point.x - hit.x) / hit.w, 0, 1),
     v: clamp((point.y - hit.y) / hit.h, 0, 1),
     point,
-    pivotX: point.x,
   };
 }
 
@@ -543,47 +579,96 @@ function markInteracted(): void {
   if (hintSignal()) hintSignal.set(false);
 }
 
+/** Recomputes the per-level leading drops so the anchor's point sits under the pinch center. */
+function syncDrops(): void {
+  const a = state.anchor;
+  if (!a) return;
+  const next = dropsFor(a.index, a.u, clamp(a.point.x, 0, state.W), state.W);
+  // Keep the currently visible integer level's drop untouched so starting a zoom never
+  // shifts the grid horizontally on frame 0.
+  const settled = Math.round(state.z);
+  if (Math.abs(state.z - settled) <= Z_EPS && settled >= 0 && settled < next.length) {
+    next[settled] = state.drops[settled];
+  }
+  state.drops = next;
+}
+
+/**
+ * Once a zoom settles at an integer level, only that level's drop is actually hiding
+ * photos on screen. Zero out inactive levels so we never trigger a phantom update when
+ * nothing is hidden at the current level.
+ */
+function normalizeSettledDrops(level: number): void {
+  const active = level >= 0 && level < state.drops.length ? state.drops[level] : 0;
+  const next = [0, 0, 0, 0, 0];
+  if (active > 0) next[level] = active;
+  state.drops = next;
+}
+
+/**
+ * Restores the leading photos that were hidden to keep the previous pinch centered
+ * and clears `drops` so subsequent upward scrolls never update the list again until
+ * a future zoom hides photos.
+ */
+function restoreLeadingPhotos(): boolean {
+  if (state.pinch !== null || state.zoomSession !== null || state.animation !== null) return false;
+  const level = Math.round(state.z);
+  if (Math.abs(state.z - level) > Z_EPS) return false;
+  if (!hasHiddenLeading(state.drops, level)) return false;
+
+  state.drops = [0, 0, 0, 0, 0];
+  // Force the decode scheduler to prioritize the newly revealed leading photos.
+  schedBucket = -1;
+  frameDirty = true;
+  requestFrame();
+  return true;
+}
+
 function beginZoom(point: Point, kind: string): void {
   stopAnimation();
   clearTimeout(state.wheelTimer);
-  // Keep pads permanently 0 so row 0 is always full from column 0 and scrolling
-  // back to the top never triggers a reflow; scroll still pins the anchor to the
-  // finger's row vertically.
+  // 捏合开始时按锚点和手指位置算出每层级开头要去掉的张数（减法），使锚点图片在每一档都能停在手指中心；
+  // 向上滑到顶部时会直接恢复这些被隐藏的图片，恢复后在下一次捏合隐藏前不再更新列表。
   state.anchor = makeAnchor(point);
+  syncDrops();
   state.zoomSession = { start: state.z, kind };
   state.fling = null;
   markInteracted();
   requestFrame();
 }
 
-/** Bounds panX so planeB covers [0, W] and (when compatible) planeA stays inside [0, W]. */
-function clampPanX(rawPanX: number, anchorIndex: number, z: number, W: number, pads: readonly number[]): number {
+/** Bounds panX so the denser planeB still covers [0, W] with no side gap, and smoothly
+ * tapers panX to 0 as `t -> 0` as well as `t -> 1` so crossing any integer level (e.g.
+ * 9 cols -> 5 cols) never snaps horizontally left or right. */
+export function clampPanX(rawPanX: number, anchorIndex: number, z: number, W: number, drops: readonly number[]): number {
   const a = Math.floor(z);
   const b = Math.min(a + 1, LEVELS.length - 1);
   const t = z - a;
   if (t <= Z_EPS || t >= 1 - Z_EPS || a === b) return 0;
-  const p = geometry(anchorIndex, z, W, pads);
-  const f = layout(anchorIndex, b, W, pads);
+  const p = geometry(anchorIndex, z, W, drops);
+  const f = layout(anchorIndex, b, W, drops);
   const { sx: sxB } = planeScale(b, a, b, t, W, p, f);
-  const loB = W - W * sxB + f.x * sxB - p.x;
-  const hiB = f.x * sxB - p.x;
-
-  const g = layout(anchorIndex, a, W, pads);
-  const { sx: sxA } = planeScale(a, a, b, t, W, p, g);
-  const loA = g.x * sxA - p.x;
-  const hiA = W - W * sxA + g.x * sxA - p.x;
-
-  const lo = Math.max(loA, loB);
-  const hi = Math.min(hiA, hiB);
-  if (lo <= hi) return clamp(rawPanX, lo, hi);
-  // When planeA and planeB's valid horizontal ranges are disjoint (or touch within
-  // floating-point noise), blend continuously between their facing endpoints so panX
-  // never teleports across the lo === hi boundary or at integer zoom crossings.
-  const pointOnA = loA > hiB ? loA : hiA;
-  const pointOnB = loA > hiB ? hiB : loB;
-  const u = clamp((t - 0.06) / 0.88, 0, 1);
-  const crossfade = u * u * (3 - 2 * u);
-  return mix(pointOnA, pointOnB, crossfade);
+  const lo = W - W * sxB + f.x * sxB - p.x;
+  const hi = f.x * sxB - p.x;
+  let bounded: number;
+  if (lo <= hi) {
+    bounded = clamp(rawPanX, lo, hi);
+  } else {
+    // lo > hi only at the numerical boundary of sxB < 1, where planeB is narrower than
+    // the viewport and no panX can make it cover. Blend across the facing endpoints so
+    // panX never teleports at that boundary or at an integer zoom crossing.
+    const u = clamp((t - 0.06) / 0.88, 0, 1);
+    const crossfade = u * u * (3 - 2 * u);
+    bounded = mix(lo, hi, crossfade);
+  }
+  // Smoothly taper panX to 0 near t = 0 (approaching the sparser level `a`), matching the
+  // natural squeeze to 0 near t = 1 so planeA lands flush at tx = 0 with zero horizontal snap.
+  if (t < 0.12) {
+    const s = t / 0.12;
+    const taper = s * s * (3 - 2 * s);
+    return bounded * taper;
+  }
+  return bounded;
 }
 
 function applyZoom(value: number, point?: Point): void {
@@ -591,7 +676,10 @@ function applyZoom(value: number, point?: Point): void {
   const at = point ?? state.anchor?.point;
   if (state.anchor && at) {
     state.anchor.point = at;
-    const p = geometry(state.anchor.index, state.z, state.W, state.pads);
+    // 水平方向完全由 dropsFor + geometry 线性插值驱动（panX 恒为 0）：
+    // 各档位列格在整数档时必须贴齐视口左右边，若强行叠加横向 panX 残差，从侧边跨档捏合时
+    // 会在每个整数档边界来回拉扯抖动。保持 panX = 0 可保证任意侧边位置跨档平滑无抖动。
+    const p = geometry(state.anchor.index, state.z, state.W, state.drops);
     state.panX = 0;
     state.scroll = clamp(p.y + state.anchor.v * p.h - at.y, 0, maxScrollNow());
   }
@@ -601,6 +689,7 @@ function applyZoom(value: number, point?: Point): void {
 function animateTo(target: number, duration = 440): Promise<void> {
   const to = clamp(target, 0, 4);
   if (!state.anchor) beginZoom({ x: state.W * 0.5, y: state.H * 0.44 }, "control");
+  const startPanX = state.panX;
   stopAnimation();
   return new Promise<void>((resolve) => {
     state.animation = {
@@ -608,6 +697,7 @@ function animateTo(target: number, duration = 440): Promise<void> {
       to,
       start: performance.now(),
       duration: reduceMotion() ? 1 : duration,
+      startPanX,
       resolve,
     };
     state.zoomSession = null;
@@ -623,8 +713,9 @@ function settle(): void {
 function finishZoom(): void {
   state.zoomSession = null;
   state.panX = 0;
-  state.scroll = clamp(state.scroll, 0, maxScrollNow());
   const level = Math.round(state.z);
+  normalizeSettledDrops(level);
+  state.scroll = clamp(state.scroll, 0, maxScrollNow());
   if (level !== state.announcedLevel) {
     announceSignal.set(t().announce(LEVELS[level]));
     state.announcedLevel = level;
@@ -799,6 +890,10 @@ function touchMove(e: GestureResponderEvent): void {
   }
   const next = state.scroll + dy;
   state.scroll = next < 0 || next > dragMaxScroll ? state.scroll + dy * 0.38 : next;
+  if (shouldRestoreAtTop(state.drops, Math.round(state.z), next, dy)) {
+    restoreLeadingPhotos();
+    dragMaxScroll = maxScrollNow();
+  }
   // The tracker keeps the window; the release reads the speed off all of it.
   historyRecord(now, point.y);
   drag.y = point.y;
@@ -845,8 +940,10 @@ function touchEnd(e: GestureResponderEvent): void {
     // Below the threshold the finger was not thrown, so the velocity is dropped. The
     // fling itself still has to exist: the overscroll spring rides on it to bring a
     // list that was dragged past an edge back to it.
+    const fast = Math.abs(raw) >= MIN_FLING_VELOCITY;
     state.fling = {
-      v: Math.abs(raw) < MIN_FLING_VELOCITY ? 0 : clamp(raw, -MAX_FLING_VELOCITY, MAX_FLING_VELOCITY),
+      v: fast ? clamp(raw, -MAX_FLING_VELOCITY, MAX_FLING_VELOCITY) : 0,
+      release: fast ? raw : 0,
     };
     requestFrame();
   } else {
@@ -863,6 +960,11 @@ function touchCancel(e: GestureResponderEvent): void {
   state.pinch = null;
   state.drag = null;
   historyReset();
+  const bounds = maxScrollNow();
+  if (state.scroll < 0 || state.scroll > bounds) {
+    state.fling = { v: 0, release: 0 };
+    requestFrame();
+  }
 }
 
 function onWheel(e: WheelEvent): void {
@@ -884,7 +986,12 @@ function onWheel(e: WheelEvent): void {
   stopAnimation(true);
   state.panX = 0;
   const units = e.deltaMode === "lines" ? 16 : 1;
-  state.scroll = clamp(state.scroll + e.delta.y * units, 0, maxScrollNow());
+  const delta = e.delta.y * units;
+  const rawNext = state.scroll + delta;
+  state.scroll = clamp(rawNext, 0, maxScrollNow());
+  if (shouldRestoreAtTop(state.drops, Math.round(state.z), rawNext, delta)) {
+    restoreLeadingPhotos();
+  }
   requestFrame();
 }
 
@@ -925,12 +1032,19 @@ function onKeyDown(e: KeyEvent): void {
     stopAnimation(true);
     if (key === "Home") {
       state.scroll = 0;
+      if (shouldRestoreAtTop(state.drops, Math.round(state.z), 0, -1)) {
+        restoreLeadingPhotos();
+      }
     } else if (key === "End") {
       state.scroll = maxScrollNow();
     } else {
       const delta = key === "ArrowDown" ? 88 : key === "ArrowUp" ? -88
         : key === "PageDown" ? state.H * 0.85 : -state.H * 0.85;
-      state.scroll = clamp(state.scroll + delta, 0, maxScrollNow());
+      const rawNext = state.scroll + delta;
+      state.scroll = clamp(rawNext, 0, maxScrollNow());
+      if (shouldRestoreAtTop(state.drops, Math.round(state.z), rawNext, delta)) {
+        restoreLeadingPhotos();
+      }
     }
     requestFrame();
     return;
@@ -973,6 +1087,7 @@ async function runDemo(): Promise<void> {
       state.anchor.u = focus.u;
       state.anchor.v = focus.v;
       state.anchor.point = point;
+      syncDrops();
     }
     await animateTo(target, 760);
     if (!state.demoPlaying || token !== state.demoToken) break;
@@ -983,14 +1098,29 @@ async function runDemo(): Promise<void> {
 
 function onRangeChange(value: number): void {
   if (!state.ready) return;
+  const now = performance.now();
+  lastInputAt = now;
+  const targetZ = clamp(4 - value, 0, 4);
   if (!state.zoomSession || state.zoomSession.kind !== "range") {
     stopDemo();
     beginZoom({ x: state.W * 0.5, y: state.H * 0.44 }, "range");
   }
-  applyZoom(4 - value);
+  if (now - lastTouchCommitAt >= TOUCH_COMMIT_COALESCE_MS) {
+    hasPendingRange = false;
+    applyZoom(targetZ);
+    commitTouchSameVsync(now, "pinching");
+  } else {
+    pendingRangeZ = targetZ;
+    hasPendingRange = true;
+    requestFrame();
+  }
 }
 
 function onRangeEnd(): void {
+  if (hasPendingRange && state.zoomSession && state.zoomSession.kind === "range") {
+    hasPendingRange = false;
+    applyZoom(pendingRangeZ);
+  }
   settle();
 }
 
@@ -1004,7 +1134,7 @@ function setViewport(width: number, height: number): void {
   if (keep) {
     const anchor = { ...keep, point: { x: width * 0.5, y: height * 0.44 } };
     state.anchor = anchor;
-    const p = geometry(anchor.index, state.z, width, state.pads);
+    const p = geometry(anchor.index, state.z, width, state.drops);
     state.scroll = clamp(p.y + anchor.v * p.h - anchor.point.y, 0, maxScrollNow());
     state.panX = 0;
   }
@@ -1038,7 +1168,7 @@ function start(): void {
   setOnTierReadyListener(() => requestFrame());
   loadPhotos().then(() => {
     state.ready = true;
-    state.scroll = layout(216, 1, state.W, state.pads).y;
+    state.scroll = layout(216, 1, state.W, state.drops).y;
     batch(() => { readySignal.set(true); });
     requestFrame();
   }).catch((error: unknown) => {

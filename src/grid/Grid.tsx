@@ -105,15 +105,17 @@ function positionOf(index: number, photo: { cropX: number; cropY: number }): str
  * instead of mutating width/height (which triggers Android requestLayout() every frame). */
 const FOCAL_BASE = 200;
 
-/** Parked pool slots use display: "none" (Android View.GONE) so HWUI skips them
- * completely during RenderNode traversal and draw-command issue. */
+/** Parked pool slots move offscreen at opacity 0 instead of display: "none" (View.GONE),
+ * because Android native <Image> views parked with display: "none" can stay stuck invisible
+ * when later recycled for newly appearing tiles (e.g. restored leading photos at row 0). */
 const PARKED_STYLE: ImageStyle = {
-  display: "none",
   position: "absolute",
   left: 0,
   top: 0,
-  width: 0,
-  height: 0,
+  width: 1,
+  height: 1,
+  opacity: 0,
+  transform: [{ translateX: -9999 }, { translateY: -9999 }],
 };
 
 /** The focal photograph's style, positioned and scaled purely on the compositor. */
@@ -129,6 +131,7 @@ function focalStyle(focal: Focal): ImageStyle {
     top: 0,
     width: FOCAL_BASE,
     height: FOCAL_BASE,
+    opacity: 1,
     transformOrigin: "0 0",
     transform: [
       { translateX: focal.x },
@@ -352,23 +355,25 @@ function tileStyle(tile: Tile, opacity: number): ImageStyle {
     const photo = photos[tile.index];
     const size = photo ? sizes[photo.source] : undefined;
     if (!photo || !size || !size.width || !size.height || tile.width <= 0 || tile.height <= 0) {
-      base = PARKED_STYLE;
-    } else {
-      base = {
-        position: "absolute",
-        left: 0,
-        top: 0,
-        width: tile.width,
-        height: tile.height,
-        opacity: 1,
-        transform: [{ translateX: tile.left }, { translateY: tile.top }],
-        objectFit: "cover",
-        objectPosition: positionOf(tile.index, photo),
-      };
+      // Never cache PARKED_STYLE for a Tile: on cold start before loadPhotos() finishes,
+      // tiles 0..17 are built in tileCache before sizes[] is ready; caching PARKED_STYLE
+      // would permanently hide them once scrolled back to the top.
+      return PARKED_STYLE;
     }
+    base = {
+      position: "absolute",
+      left: 0,
+      top: 0,
+      width: tile.width,
+      height: tile.height,
+      opacity: 1,
+      transform: [{ translateX: tile.left }, { translateY: tile.top }],
+      objectFit: "cover",
+      objectPosition: positionOf(tile.index, photo),
+    };
     tileStyleCache.set(tile, base);
   }
-  if (base === PARKED_STYLE || opacity >= 0.995) return base;
+  if (opacity >= 0.995) return base;
   // Disjoint leaf ImageView alpha: Android applies Paint.setAlpha() directly with ZERO
   // full-screen Scratch RenderTarget saveLayer FBO. Quantize to 64 steps to skip micro-diffs.
   const alpha = opacity <= 0.005 ? 0 : Math.round(opacity * 64) / 64;
@@ -377,11 +382,10 @@ function tileStyle(tile: Tile, opacity: number): ImageStyle {
 
 /** One photograph: a single leaf Image view with permanent TIER_XS placeholder. */
 function TileView(props: { slot: PooledSlot; opacity: number }) {
-  const index = props.slot.tile ? props.slot.tile.index : props.slot.lastIndex;
   return (
     <Image
-      src={srcFor(index, props.slot.tier)}
-      placeholder={placeholderFor(index)}
+      src={srcFor(props.slot.tile ? props.slot.tile.index : props.slot.lastIndex, props.slot.tier)}
+      placeholder={placeholderFor(props.slot.tile ? props.slot.tile.index : props.slot.lastIndex)}
       fadeDuration={0}
       style={props.slot.tile ? tileStyle(props.slot.tile, props.opacity) : PARKED_STYLE}
     />

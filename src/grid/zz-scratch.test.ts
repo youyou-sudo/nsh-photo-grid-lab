@@ -20,9 +20,9 @@ test("scratch: pinch edges", async () => {
     s.z = z;
     s.ready = true;
     s.anchor = { index: 200, u: 0.5, v: 0.5, point };
-    const p = geometry(200, z, W, s.pads);
+    const p = geometry(200, z, W, s.drops);
     s.panX = point.x - p.x - 0.5 * p.w;
-    s.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s.pads), p.y + 0.5 * p.h - point.y));
+    s.scroll = Math.max(0, Math.min(maxScroll(W, H, z, s.drops), p.y + 0.5 * p.h - point.y));
     const f = computeFrame(s, 0);
     for (const pl of f.planes) {
       const c = LEVELS[pl.level];

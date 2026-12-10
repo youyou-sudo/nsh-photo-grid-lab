@@ -11,8 +11,6 @@ export interface Anchor {
   u: number;
   v: number;
   point: Point;
-  /** Initial horizontal pinch center (dp), frozen for the zoom so column offset K never jumps. */
-  pivotX?: number;
 }
 
 export interface ZoomSession {
@@ -25,6 +23,7 @@ export interface Animation {
   to: number;
   start: number;
   duration: number;
+  startPanX: number;
   resolve: (() => void) | null;
 }
 
@@ -58,12 +57,14 @@ export interface GridState {
   z: number;
   scroll: number;
   panX: number;
-  pads: number[];
+  /** Leading records each level hides so the anchored point lands under the pinch center. */
+  drops: number[];
   ready: boolean;
   anchor: Anchor | null;
   zoomSession: ZoomSession | null;
   animation: Animation | null;
-  fling: { v: number } | null;
+  /** The coast: `v` is the current velocity, `release` the raw one at the finger's lift. */
+  fling: { v: number; release: number } | null;
   selection: { index: number | null; time: number };
   announcedLevel: number;
   demoPlaying: boolean;
@@ -97,7 +98,7 @@ export function createState(): GridState {
     z: 1,
     scroll: 0,
     panX: 0,
-    pads: [0, 0, 0, 0, 0],
+    drops: [0, 0, 0, 0, 0],
     ready: false,
     anchor: null,
     zoomSession: null,

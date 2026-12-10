@@ -71,17 +71,17 @@ test("pinch velocity gate blocks heavy decode during fast pinch and orders cente
 
   const W = 412;
   const H = 860;
-  const pads = [0, 0, 0, 0, 0];
+  const drops = [0, 0, 0, 0, 0];
   // Level 1 (3 cols -> TIER_M) requests are sorted strictly by distance from viewport center.
-  const reqs = buildCenterFirstRequests(1, 2000, W, H, pads);
+  const reqs = buildCenterFirstRequests(1, 2000, W, H, drops);
   expect(reqs.length).toBeGreaterThan(10);
   for (let i = 1; i < reqs.length; i++) {
     expect(reqs[i].dist).toBeGreaterThanOrEqual(reqs[i - 1].dist);
     expect(reqs[i].tier).toBe(TIER_M);
   }
   // Dense levels (9/13 cols -> TIER_XS) need no heavy decode requests.
-  expect(buildCenterFirstRequests(3, 2000, W, H, pads).length).toBe(0);
-  expect(buildCenterFirstRequests(4, 2000, W, H, pads).length).toBe(0);
+  expect(buildCenterFirstRequests(3, 2000, W, H, drops).length).toBe(0);
+  expect(buildCenterFirstRequests(4, 2000, W, H, drops).length).toBe(0);
 });
 
 test("loadEpoch discards stale queued decode tasks before decoding", async () => {
@@ -215,9 +215,9 @@ test("tier-specific per-frame upgrade budgets and strict opacity boundary snappi
   s.H = H;
   s.z = 2.5;
   s.ready = true;
-  s.anchor = { index: 200, u: 0.5, v: 0.5, point, pivotX: point.x };
-  const p = geometry(200, 2.5, W, s.pads);
-  s.scroll = Math.max(0, Math.min(maxScroll(W, H, 2.5, s.pads), p.y + 0.5 * p.h - point.y));
+  s.anchor = { index: 200, u: 0.5, v: 0.5, point };
+  const p = geometry(200, 2.5, W, s.drops);
+  s.scroll = Math.max(0, Math.min(maxScroll(W, H, 2.5, s.drops), p.y + 0.5 * p.h - point.y));
 
   s.fadeAlpha = 0.996;
   const fOpaque = computeFrame(s, 0);

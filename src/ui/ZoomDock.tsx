@@ -1,8 +1,9 @@
 // The zoom dock: the two step buttons and the density slider between them.
 
-import { Text, View } from "nsh";
-import { Slider } from "nsh/base";
-import { engine, hudSignal, langSignal, zoomFillScale, zoomValueSignal } from "../grid/engine";
+import { View } from "nsh";
+import type { GestureResponderEvent, ViewRef } from "nsh";
+import { clamp } from "../grid/constants";
+import { engine, hudSignal, langSignal, zoomFillScale } from "../grid/engine";
 import { strings } from "../i18n";
 
 const ICON = "#33363c";
@@ -47,6 +48,47 @@ function StepButton(props: { cross: boolean; disabled: boolean; label: string; o
 }
 
 export function ZoomDock(props: { bottom: number }) {
+  let trackRef: ViewRef | null = null;
+  let trackOriginX = 0;
+  let trackOriginKnown = false;
+  let dragging = false;
+
+  function measureTrack(): void {
+    const node = trackRef;
+    if (!node) return;
+    node.measure().then((result) => {
+      if (!result) return;
+      trackOriginX = result.pagePosition.x;
+      trackOriginKnown = true;
+    }).catch(() => {});
+  }
+
+  function valueFromEvent(e: GestureResponderEvent): number {
+    const touch = e.changedTouches.length ? e.changedTouches[e.changedTouches.length - 1] : e;
+    const localX = touch.pageX - trackOriginX;
+    return clamp((localX - THUMB_SIZE * 0.5) / THUMB_TRAVEL, 0, 1) * 4;
+  }
+
+  function onTrackStart(e: GestureResponderEvent): void {
+    dragging = true;
+    if (!trackOriginKnown) {
+      measureTrack();
+      return;
+    }
+    engine.onRangeChange(valueFromEvent(e));
+  }
+
+  function onTrackMove(e: GestureResponderEvent): void {
+    if (!dragging || !trackOriginKnown) return;
+    engine.onRangeChange(valueFromEvent(e));
+  }
+
+  function onTrackEnd(): void {
+    if (!dragging) return;
+    dragging = false;
+    engine.onRangeEnd();
+  }
+
   return (
     <View
       role="group"
@@ -84,7 +126,22 @@ export function ZoomDock(props: { bottom: number }) {
           onPress={() => engine.step(1)}
           label={strings(langSignal()).zoomOut}
         />
-        <View style={{ width: TRACK_WIDTH, height: 40, justifyContent: "center" }}>
+        <View
+          ref={(node: ViewRef | null) => {
+            trackRef = node;
+            if (node) measureTrack();
+          }}
+          onLayout={() => measureTrack()}
+          onStartShouldSetResponder={() => true}
+          onMoveShouldSetResponder={() => true}
+          onResponderTerminationRequest={() => false}
+          onTouchStart={onTrackStart}
+          onTouchMove={onTrackMove}
+          onTouchEnd={onTrackEnd}
+          onTouchCancel={onTrackEnd}
+          accessibilityLabel={strings(langSignal()).size}
+          style={{ width: TRACK_WIDTH, height: 40, justifyContent: "center" }}
+        >
           <View
             style={{
               position: "absolute",
@@ -127,7 +184,7 @@ export function ZoomDock(props: { bottom: number }) {
             <View style={{ width: 1, height: 5, borderRadius: 2, backgroundColor: "#878d96", opacity: 0.5 }} />
             <View style={{ width: 1, height: 5, borderRadius: 2, backgroundColor: "#878d96", opacity: 0.5 }} />
           </View>
-          {/* Visual thumb: pure RenderNode translateX (never mutates left/width during pinch). */}
+          {/* Visual thumb: pure RenderNode translateX (zero requestLayout during drag/pinch). */}
           <View
             style={{
               position: "absolute",
@@ -142,27 +199,6 @@ export function ZoomDock(props: { bottom: number }) {
               boxShadow: "0 1px 5px rgba(17,17,17,0.267), 0 2px 7px rgba(51,51,51,0.067)",
               pointerEvents: "none",
               transform: [{ translateX: zoomThumbX }],
-            }}
-          />
-          {/* Native Slider kept solely for touch dragging and accessibility; its own thumb is hidden. */}
-          <Slider
-            value={zoomValueSignal()}
-            min={0}
-            max={4}
-            step={0.001}
-            accessibilityLabel={strings(langSignal()).size}
-            onChange={(e) => {
-              const v = Array.isArray(e.value) ? e.value[0] : e.value;
-              engine.onRangeChange(v);
-            }}
-            onChangeEnd={() => engine.onRangeEnd()}
-            trackStyle={{ height: 40, justifyContent: "center" }}
-            indicatorStyle={{ height: 3, backgroundColor: "transparent" }}
-            rangeStyle={{ backgroundColor: "transparent" }}
-            thumbStyle={{
-              width: THUMB_SIZE,
-              height: THUMB_SIZE,
-              opacity: 0,
             }}
           />
         </View>

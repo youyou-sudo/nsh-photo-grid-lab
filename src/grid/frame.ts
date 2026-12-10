@@ -1,12 +1,17 @@
 // computeFrame(state): the immutable frame the views render. Pure: reads the state, writes nothing.
 
-import { COUNT, LEVELS, clamp, gapFor, mod } from "./constants";
-import { Z_EPS, geometry, layout, lowerBound, one, pitchFor, planeScale } from "./layout";
+import { COUNT, LEVELS, clamp, gapFor } from "./constants";
+import { Z_EPS, geometry, layout, lowerBound, maxScroll, one, planeScale } from "./layout";
 import type { GridState, Rect } from "./state";
 
 /** One tile, in its plane's own coordinates. */
 export interface Tile {
-  /** The identity of the cell, stable while the window slides under it. */
+  /**
+   * The identity of one record at one level. Stable while the window slides under
+   * it, and stable across a reflow (a change of `drops`): a record that both frames
+   * draw keeps its key, so its view is reused with the image already loaded into it
+   * and only records that newly appear have to be built.
+   */
   key: string;
   index: number;
   /** Absolute plane coordinates: they do not change while the window slides. */
@@ -73,7 +78,7 @@ export interface Frame {
 }
 
 /**
- * One tile object per cell, for as long as the cell means the same thing.
+ * One tile object per record at a level, for as long as the record means the same thing.
  *
  * A tile's left/top/width/height are absolute plane coordinates: they follow the
  * cell and the viewport width, never the scroll or the zoom. The values were
@@ -100,9 +105,9 @@ function tileFor(
   ) {
     return cached;
   }
-  // `index` follows the level's pad and the box follows the viewport width: both
-  // change what a cell draws without changing its key, so a stale entry is replaced
-  // rather than reused. Keys name cells, so the map is bounded by the grid itself.
+  // The box follows the viewport width, which changes where a record sits without
+  // changing its key, so a stale entry is replaced rather than reused. Keys name
+  // records, so the map is bounded by the grid itself.
   const tile: Tile = { key, index, left, top, width, height };
   tileCache.set(key, tile);
   return tile;
@@ -110,15 +115,13 @@ function tileFor(
 
 /** Build one plane from a level, the screen point and scale it is pinned at, and an opacity. */
 /**
- * How many genuinely new tile views one frame may create.
+ * How many new tile views an invisible pre-warm plane (`opacity === 0`) may create per frame.
  *
- * At 120 Hz (8.33 ms budget), creating 48+ native views in one frame stalls the
- * mobile UI thread. Capping visible planes at 20/frame (2,400 tiles/sec) and
- * pre-warmed invisible planes at 8/frame keeps every frame well inside budget.
+ * Visible planes (the opaque base `planeB`, the fading `planeA`, and the settled single
+ * plane) must never drop on-screen tiles — dropping them leaves visible blank holes during
+ * fast zoom-in or scroll. Only invisible background pre-warming is throttled per frame.
  */
-const NEW_TILES_PER_FRAME = 24;
-const MORPH_TILES_PER_FRAME = 24;
-const WARM_TILES_PER_FRAME = 8;
+const WARM_TILES_PER_FRAME = 16;
 /** The keys each level drew last frame, and the viewport they were drawn for. */
 const drawn = new Map<number, Set<string>>();
 let drawnW = 0;
@@ -133,28 +136,39 @@ export function tilesHeldBack(): boolean {
   return held > 0;
 }
 
-/** Keeps a plane's horizontal extent bounded by the viewport [0, W]:
- * - wider planes (sx >= 1) must cover [0, W] with no side gaps (tx <= 0, tx + W*sx >= W)
- * - narrower planes (sx < 1) must stay inside [0, W] without spilling off-screen */
+/** Keeps a plane's horizontal extent covering the viewport [0, W]:
+ * - planes at least as wide as the viewport (sx >= 1) must cover [0, W] with no side
+ *   gaps (tx <= 0, tx + W*sx >= W)
+ * - narrower planes (sx < 1) are not clamped at all: such a plane is only ever the
+ *   sparser one on top of the denser planeB, which is opaque and covers the whole
+ *   viewport underneath. A strip the sparser plane slides out of therefore shows planeB
+ *   — the crossfade in progress — never empty background. Clamping it here is exactly
+ *   what made the anchored photograph drift away from the finger: with the anchor pinned
+ *   the sparser plane slides out by a fraction of a column (measured over pinches at
+ *   every level and every pinch point: at most a third of a column on the square grids,
+ *   and under four fifths at the single-column level 0, whose cell is the viewport
+ *   width). */
 function clampPlaneX(tx: number, W: number, sx: number): number {
   const pw = W * sx;
-  return pw >= W ? clamp(tx, W - pw, 0) : clamp(tx, 0, W - pw);
+  return pw >= W ? clamp(tx, W - pw, 0) : tx;
 }
 
 /** Keeps a plane's vertical extent pinned to the top/bottom edges during pinch:
  * - taller planes (ph >= H) cover [0, H] with no top/bottom gap (ty <= 0, ty + ph >= H)
  * - shorter planes (ph < H) stay pinned to the top edge (ty = 0) */
 function clampPlaneY(
-  ty: number, H: number, level: number, W: number, pads: readonly number[], sy: number,
+  ty: number, H: number, level: number, W: number, drops: readonly number[], sy: number,
 ): number {
-  const ph = one(W, level, pads) * sy;
+  const ph = one(W, level, drops) * sy;
   return ph >= H ? clamp(ty, H - ph, 0) : 0;
 }
 
 function makePlane(
   level: number, tx: number, ty: number, sx: number, sy: number, alpha: number, promoted: boolean,
-  W: number, H: number, pads: readonly number[], rects: Rect[], keep: number,
-  budgetLimit: number = NEW_TILES_PER_FRAME,
+  W: number, H: number, drops: readonly number[], rects: Rect[], keep: number,
+  budgetLimit: number = Infinity,
+  clipMinY?: number,
+  clipMaxY?: number,
 ): Plane | null {
   // A mosaic that has faded to nothing is not drawn. One asked for at zero opacity on
   // purpose is: that is how a level is mounted ahead of the zoom that needs it.
@@ -169,11 +183,15 @@ function makePlane(
   const marginY = H * 0.2;
 
   // Tight visible window in the level's own coordinates (matching the [-2, W+2] screen cull)
-  // so we do not iterate or allocate keys for offscreen margin cells.
+  // so we do not iterate or allocate keys for offscreen margin cells. When `clipMinY/clipMaxY`
+  // are supplied (for a sparser plane during pinch morphing), intersect with the target
+  // settled screen so tiles that will not appear on the next screen are never mounted or faded.
   const vx0 = (-2 - tx) / sx;
   const vx1 = (W + 2 - tx) / sx;
-  const vy0 = (-2 - ty) / sy;
-  const vy1 = (H + 2 - ty) / sy;
+  const rawVy0 = (-2 - ty) / sy;
+  const rawVy1 = (H + 2 - ty) / sy;
+  const vy0 = clipMinY !== undefined ? Math.max(rawVy0, clipMinY) : rawVy0;
+  const vy1 = clipMaxY !== undefined ? Math.min(rawVy1, clipMaxY) : rawVy1;
 
   const tiles: Tile[] = [];
   const drawnBefore = drawn.get(level);
@@ -181,8 +199,7 @@ function makePlane(
   let localCreated = 0;
 
   const tryPush = (
-    i: number, keyPrefix: string, row: number, col: number, isSingle: boolean,
-    bx: number, by: number, bw: number, bh: number,
+    i: number, keyPrefix: string, bx: number, by: number, bw: number, bh: number,
   ) => {
     const screenX = tx + bx * sx;
     const screenY = ty + by * sy;
@@ -190,9 +207,9 @@ function makePlane(
     const screenH = bh * sy;
     if (screenY + screenH < -2 || screenY > H + 2) return;
     if (screenX + screenW < -2 || screenX > W + 2) return;
-    const key = isSingle ? keyPrefix + i : keyPrefix + row + ":c" + col;
+    const key = keyPrefix + i;
     if (drawnBefore === undefined || !drawnBefore.has(key)) {
-      if (i !== keep && (created >= NEW_TILES_PER_FRAME || localCreated >= budgetLimit)) {
+      if (i !== keep && localCreated >= budgetLimit) {
         held++;
         return;
       }
@@ -204,21 +221,28 @@ function makePlane(
     rects.push({ index: i, x: screenX, y: screenY, w: screenW, h: screenH });
   };
 
+  // A key names a record, not a cell: it is the level and the record index, so
+  // scrolling and a reflow (drops changing) leave it alone. The records that stay
+  // on screen keep their identity, and with it the images they already hold; only
+  // records that newly appear build a tile.
+  const keyPrefix = "L" + level + ":i";
   if (c === 1) {
-    const keyPrefix = "L" + level + ":i";
-    const start = lowerBound(vy0, W);
-    const end = lowerBound(vy1, W) + 2;
-    const first = Math.max(0, start);
-    const last = Math.min(COUNT, end);
-    for (let i = first; i < last; i++) {
-      const p = layout(i, level, W, pads);
-      tryPush(i, keyPrefix, 0, 0, true, p.x, p.y, p.w, p.h);
+    if (vy1 >= vy0) {
+      const start = lowerBound(vy0, W);
+      const end = lowerBound(vy1, W) + 2;
+      const first = Math.max(0, start);
+      const last = Math.min(COUNT, end);
+      for (let i = first; i < last; i++) {
+        const p = layout(i, level, W, drops);
+        if (clipMinY !== undefined && p.y + p.h < clipMinY) continue;
+        if (clipMaxY !== undefined && p.y > clipMaxY) continue;
+        tryPush(i, keyPrefix, p.x, p.y, p.w, p.h);
+      }
     }
-  } else {
-    const keyPrefix = "L" + level + ":r";
+  } else if (vy1 >= vy0) {
     const pitch = (W + gap) / c;
-    const pad = pads[level];
-    const maxRow = Math.ceil((COUNT + pad) / c) - 1;
+    const drop = drops[level];
+    const maxRow = Math.ceil((COUNT - drop) / c) - 1;
     const r0 = Math.max(0, Math.floor(vy0 / pitch));
     const r1 = Math.min(maxRow, Math.floor(vy1 / pitch));
     const c0 = Math.max(0, Math.floor(vx0 / pitch));
@@ -226,14 +250,16 @@ function makePlane(
     const size = pitch - gap;
     for (let row = r0; row <= r1; row++) {
       const by = row * pitch;
+      if (clipMinY !== undefined && by + size < clipMinY) continue;
+      if (clipMaxY !== undefined && by > clipMaxY) continue;
       const screenY = ty + by * sy;
       const screenH = size * sy;
       if (screenY + screenH < -2 || screenY > H + 2) continue;
-      const rowBase = row * c - pad;
+      const rowBase = row * c + drop;
       for (let col = c0; col <= c1; col++) {
         const i = rowBase + col;
-        if (i < 0 || i >= COUNT) continue;
-        tryPush(i, keyPrefix, row, col, false, col * pitch, by, size, size);
+        if (i >= COUNT) continue;
+        tryPush(i, keyPrefix, col * pitch, by, size, size);
       }
     }
   }
@@ -275,7 +301,7 @@ export function hitTest(rects: readonly Rect[], x: number, y: number): Rect | nu
 }
 
 export function computeFrame(state: GridState, now: number): Frame {
-  const { W, H, z, scroll, panX, pads, anchor } = state;
+  const { W, H, z, scroll, panX, drops, anchor } = state;
   const rects: Rect[] = [];
   const planes: Plane[] = [];
   let focal: Focal | null = null;
@@ -283,8 +309,8 @@ export function computeFrame(state: GridState, now: number): Frame {
   // first. The anchored record is exempt: it is what the zoom is pinned to.
   created = 0;
   held = 0;
-  // A key names a cell, not a size: after the viewport changes the cells it lists are
-  // no longer the ones that are mounted, so the record starts over.
+  // A key names a record, not a size: after the viewport changes the tiles it lists
+  // are no longer the ones that are mounted, so the record starts over.
   if (W !== drawnW || H !== drawnH) {
     drawnW = W;
     drawnH = H;
@@ -300,7 +326,7 @@ export function computeFrame(state: GridState, now: number): Frame {
   const promoteLayers = zooming || morphing;
 
   if (anchor && morphing) {
-    const p = geometry(anchor.index, z, W, pads);
+    const p = geometry(anchor.index, z, W, drops);
     const fx = p.x + panX;
     const fy = p.y - scroll;
     // Remap the crossfade to [0.06, 0.94] (symmetric around 0.5): near either end of
@@ -317,41 +343,24 @@ export function computeFrame(state: GridState, now: number): Frame {
     // plane for the per-frame tile creation budget. planeB (wider, sxB >= 1) always
     // renders underneath at opacity 1 while morphing so only the top layer (planeA)
     // fades 0 <-> 1, halving offscreen compositing and blending bandwidth.
-    const f = layout(anchor.index, b, W, pads);
+    const f = layout(anchor.index, b, W, drops);
     const { sx: sxB, sy: syB } = planeScale(b, a, b, t, W, p, f);
-    const g = layout(anchor.index, a, W, pads);
+    const g = layout(anchor.index, a, W, drops);
     const { sx: sxA, sy: syA } = planeScale(a, a, b, t, W, p, g);
 
-    // When pads are 0 (no leading blank cells), zoom horizontally around the pinch X
-    // center while snapping the inter-plane offset (txA - txB) to an exact integer
-    // multiple of the scaled column stride so vertical grid lines stay 0-px aligned
-    // even for off-center pinches.
-    const usePadAlign = pads[a] !== 0 || pads[b] !== 0;
-    const pivotX = clamp(anchor.pivotX ?? anchor.point.x, 0, W);
-    let rawTxB: number;
-    let rawTxA: number;
-    if (usePadAlign) {
-      rawTxB = fx - f.x * sxB;
-      rawTxA = fx - g.x * sxA;
-    } else if (a >= 1) {
-      const dc = LEVELS[b] - LEVELS[a];
-      const K = clamp(Math.round((pivotX / W) * dc), 0, dc);
-      const r = K / dc;
-      const stride = pitchFor(b, W) * sxB;
-      const loB = Math.max(W * (1 - sxB), -K * stride);
-      const hiB = Math.min(0, W * (1 - sxA) - K * stride);
-      rawTxB = loB <= hiB ? clamp(r * W * (1 - sxB), loB, hiB) : r * W * (1 - sxB);
-      rawTxA = rawTxB + K * stride;
-    } else {
-      rawTxB = pivotX * (1 - sxB);
-      rawTxA = pivotX * (1 - sxA);
-    }
+    // Both planes are pinned by the anchored photograph's left edge, so it stays exactly
+    // on the finger instead of drifting with a pinch-center snap. It lands on a column
+    // cell of each level, and the two planes share the same scaled stride, so the
+    // inter-plane offset is a whole number of strides: the vertical grid lines still
+    // line up to the pixel while the photograph keeps its place under the finger.
+    const rawTxB = fx - f.x * sxB;
+    const rawTxA = fx - g.x * sxA;
 
     const rawTyB = fy - f.y * syB;
     const txB = clampPlaneX(rawTxB, W, sxB);
-    const tyB = clampPlaneY(rawTyB, H, b, W, pads, syB);
+    const tyB = clampPlaneY(rawTyB, H, b, W, drops, syB);
     const clampedB = Math.abs(txB - rawTxB) > 0.5 || Math.abs(tyB - rawTyB) > 0.5;
-    const planeB = makePlane(b, txB, tyB, sxB, syB, 1, promoteLayers, W, H, pads, rects, keep, MORPH_TILES_PER_FRAME);
+    const planeB = makePlane(b, txB, tyB, sxB, syB, 1, promoteLayers, W, H, drops, rects, keep);
     if (planeB) planes.push(planeB);
 
     let clampedA = false;
@@ -359,26 +368,39 @@ export function computeFrame(state: GridState, now: number): Frame {
     let hasPlaneA = false;
     if (alphaA >= 0.001) {
       const rawTyA = fy - g.y * syA;
-      txA = clampPlaneX(rawTxA, W, sxA);
-      const tyA = clampPlaneY(rawTyA, H, a, W, pads, syA);
+      // Follow planeB's horizontal clamp offset so both planes stay stride-locked on side edges.
+      txA = clampPlaneX(rawTxA + (txB - rawTxB), W, sxA);
+      const tyA = clampPlaneY(rawTyA, H, a, W, drops, syA);
       clampedA = Math.abs(txA - rawTxA) > 0.5 || Math.abs(tyA - rawTyA) > 0.5;
-      const planeA = makePlane(a, txA, tyA, sxA, syA, alphaA, promoteLayers, W, H, pads, rects, keep, MORPH_TILES_PER_FRAME);
+      // Only mount/fade tiles of planeA that belong to level `a`'s actual settled viewport
+      // so zooming in/out never creates or fades off-target tiles above/below the next screen.
+      const scrollA = clamp(g.y + anchor.v * g.h - anchor.point.y, 0, maxScroll(W, H, a, drops));
+      const planeA = makePlane(
+        a, txA, tyA, sxA, syA, alphaA, promoteLayers, W, H, drops, rects, keep, Infinity,
+        scrollA - 2, scrollA + H + 2,
+      );
       if (planeA) {
         planes.push(planeA);
         hasPlaneA = true;
       }
     }
 
-    // Pre-mount the next denser level only once the zoom is past the midpoint, using
-    // only leftover tile budget (capped at WARM_TILES_PER_FRAME), painted underneath.
-    if (b < LEVELS.length - 1 && t >= 0.45) {
+    // Pre-mount the next level ahead of the zoom (denser `b + 1` when zooming out past
+    // the midpoint, or sparser `a - 1` when zooming in toward `a`), painted underneath at
+    // opacity 0 with a per-frame tile budget, clipped to that level's settled screen.
+    const warmLevel = t >= 0.45
+      ? (b < LEVELS.length - 1 ? b + 1 : -1)
+      : (t >= 0.06 && a > 0 ? a - 1 : -1);
+    if (warmLevel >= 0) {
       const mark = rects.length;
-      const h = layout(anchor.index, b + 1, W, pads);
-      const { sx: sxW, sy: syW } = planeScale(b + 1, a, b, t, W, p, h);
-      const txW = clampPlaneX(usePadAlign ? fx - h.x * sxW : pivotX * (1 - sxW), W, sxW);
-      const tyW = clampPlaneY(fy - h.y * syW, H, b + 1, W, pads, syW);
+      const h = layout(anchor.index, warmLevel, W, drops);
+      const { sx: sxW, sy: syW } = planeScale(warmLevel, a, b, t, W, p, h);
+      const txW = clampPlaneX(fx - h.x * sxW, W, sxW);
+      const tyW = clampPlaneY(fy - h.y * syW, H, warmLevel, W, drops, syW);
+      const scrollW = clamp(h.y + anchor.v * h.h - anchor.point.y, 0, maxScroll(W, H, warmLevel, drops));
       const warm = makePlane(
-        b + 1, txW, tyW, sxW, syW, 0, promoteLayers, W, H, pads, rects, keep, WARM_TILES_PER_FRAME,
+        warmLevel, txW, tyW, sxW, syW, 0, promoteLayers, W, H, drops, rects, keep, WARM_TILES_PER_FRAME,
+        scrollW - 2, scrollW + H + 2,
       );
       if (warm) planes.unshift(warm);
       rects.length = mark;
@@ -394,7 +416,7 @@ export function computeFrame(state: GridState, now: number): Frame {
     }
   } else {
     const level = Math.round(z);
-    const plane = makePlane(level, 0, -scroll, 1, 1, 1, promoteLayers, W, H, pads, rects, -1);
+    const plane = makePlane(level, 0, -scroll, 1, 1, 1, promoteLayers, W, H, drops, rects, -1);
     if (plane) planes.push(plane);
   }
 
@@ -423,7 +445,7 @@ export function computeFrame(state: GridState, now: number): Frame {
   let ringAlive = false;
   if (state.selection.index !== null && now - state.selection.time < 850) {
     const life = (now - state.selection.time) / 850;
-    const p = geometry(state.selection.index, z, W, pads);
+    const p = geometry(state.selection.index, z, W, drops);
     const ringPanX = (anchor && t > Z_EPS && t < 1 - Z_EPS) ? panX : 0;
     ring = {
       index: state.selection.index,
