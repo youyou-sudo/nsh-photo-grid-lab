@@ -52,9 +52,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: native-shell/setup-nsh@v1
-        with:
-          components: linux-linker, tui, web
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          "$HOME/.local/bin/nsh" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "NSH_INSTALL_DIR=$HOME/.nsh" >> "$GITHUB_ENV"
 
       - name: Package the desktop app, the TUI and the web site
         run: |
@@ -100,9 +103,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: native-shell/setup-nsh@v1
-        with:
-          components: windows-linker
+      - name: Install nsh
+        run: |
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Package the Windows app
         run: |
@@ -132,10 +136,12 @@ jobs:
         with:
           targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
 
-      - uses: native-shell/setup-nsh@v1
-        id: nsh
-        with:
-          components: macos-linker, ios
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          "$HOME/.local/bin/nsh" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "NSH_VERSION=$("$HOME/.local/bin/nsh" --version | awk '{print $2}')" >> "$GITHUB_ENV"
 
       # This job compiles a release runner for macOS, iOS and the simulator, one after another, and
       # nsh's cargo keeps every compiled dependency in ~/.cargo/targets (a shared store: --target-dir
@@ -146,7 +152,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/targets
-          key: ${{ runner.os }}-cargo-${{ steps.nsh.outputs.version }}
+          key: ${{ runner.os }}-cargo-${{ env.NSH_VERSION }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
@@ -205,9 +211,11 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
-      - uses: native-shell/setup-nsh@v1
-        with:
-          components: android
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          "$HOME/.local/bin/nsh" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install the Android SDK, build tools and NDK
         run: |

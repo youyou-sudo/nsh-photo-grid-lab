@@ -43,9 +43,11 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - uses: native-shell/setup-nsh@v1
-        with:
-          components: web
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          "$HOME/.local/bin/nsh" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Package the web app
         run: |
