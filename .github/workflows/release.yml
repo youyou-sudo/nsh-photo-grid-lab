@@ -273,6 +273,8 @@ jobs:
       - name: Upload the archives
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job downloads artifacts only, so there is no checkout for gh to read the repo from.
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag || 'nightly' }}
         run: |
           set -euo pipefail
