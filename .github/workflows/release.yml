@@ -134,13 +134,28 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+          targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
 
       - name: Install nsh
         run: |
           curl -fsSL https://nsh.dev/install.sh | sh
           "$HOME/.local/bin/nsh" --version
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "NSH_VERSION=$("$HOME/.local/bin/nsh" --version | awk '{print $2}')" >> "$GITHUB_ENV"
+
+      # This job compiles a release runner for macOS, iOS and the simulator, one after another:
+      # the cache is what keeps a nightly under five minutes once the first run has warmed it.
+      - name: Cache the Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .nsh/rust/target
+          key: ${{ runner.os }}-nsh-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json', 'nsh.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-${{ env.NSH_VERSION }}-
+            ${{ runner.os }}-nsh-
 
       - name: Package the Mac app and the iOS apps
         run: |
