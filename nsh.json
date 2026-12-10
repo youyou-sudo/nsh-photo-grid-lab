@@ -1,6 +1,6 @@
 {
   "name": "nsh-photo-grid-lab",
-  "id": "com.example.nshphotogridlab",
+  "id": "io.github.youyousudo.photogridlab",
   "version": "1.0.1",
   "build": 2,
   "dependencies": {}
