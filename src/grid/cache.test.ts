@@ -3,7 +3,7 @@
 
 import { expect, test } from "nsh/test";
 import { computeFrame } from "./frame";
-import { canConsumeTierUpgrade } from "./Grid";
+import { canConsumeTierUpgrade, createSlotPool, parkedStyle } from "./Grid";
 import { createState } from "./state";
 import { geometry, maxScroll } from "./layout";
 import {
@@ -227,4 +227,62 @@ test("tier-specific per-frame upgrade budgets and strict opacity boundary snappi
   s.fadeAlpha = 0.004;
   const fHidden = computeFrame(s, 0);
   expect(fHidden.planes.find((pl) => pl.level === 2)).toBe(undefined);
+});
+
+test("parked pinch pool slots preserve tile dimensions so recycled perimeter tiles never decode at 1x1", async () => {
+  await loadPhotos();
+
+  const W = 412;
+  const H = 860;
+  const point = { x: W * 0.5, y: H * 0.44 };
+  const s = createState();
+  s.W = W;
+  s.H = H;
+  s.ready = true;
+  s.anchor = { index: 200, u: 0.5, v: 0.5, point };
+  s.zoomSession = { start: 3, kind: "pinch" };
+
+  // Frame 1: level 3 (9 cols) at z = 2.95 (full perimeter visible on plane-3).
+  s.z = 2.95;
+  let p = geometry(200, s.z, W, s.drops);
+  s.scroll = Math.max(0, Math.min(maxScroll(W, H, s.z, s.drops), p.y + 0.5 * p.h - point.y));
+  const fWide = computeFrame(s, 0);
+  const planeWide = fWide.planes.find((pl) => pl.level === 3)!;
+  expect(planeWide.promoted).toBe(true);
+  expect(planeWide.tiles.length).toBeGreaterThan(100);
+  const tileW = planeWide.tiles[0].width;
+  const tileH = planeWide.tiles[0].height;
+  expect(tileW).toBeGreaterThan(30);
+  expect(tileH).toBeGreaterThan(30);
+
+  const pool = createSlotPool();
+  const slotsWide = pool.sync(planeWide, fWide);
+  expect(slotsWide.length).toBe(planeWide.tiles.length);
+
+  // Frame 2: pinch in to z = 2.5 — perimeter tiles leave viewport and get parked.
+  s.z = 2.5;
+  p = geometry(200, s.z, W, s.drops);
+  s.scroll = Math.max(0, Math.min(maxScroll(W, H, s.z, s.drops), p.y + 0.5 * p.h - point.y));
+  const fZoomed = computeFrame(s, 16);
+  const planeZoomed = fZoomed.planes.find((pl) => pl.level === 3)!;
+  expect(planeZoomed.tiles.length).toBeLessThan(planeWide.tiles.length);
+
+  const slotsParked = pool.sync(planeZoomed, fZoomed);
+  const parked = slotsParked.filter((slot) => slot.tile === null);
+  expect(parked.length).toBeGreaterThan(0);
+  for (const slot of parked) {
+    expect(slot.lastWidth).toBe(tileW);
+    expect(slot.lastHeight).toBe(tileH);
+    const style = parkedStyle(slot.lastWidth, slot.lastHeight);
+    expect(style.width).toBe(tileW);
+    expect(style.height).toBe(tileH);
+    expect(style.opacity).toBe(0);
+  }
+
+  // Frame 3: pinch back out to z = 2.95 — parked slots recycle for perimeter tiles without growing pool.
+  const slotsBack = pool.sync(planeWide, computeFrame({ ...s, z: 2.95 }, 32));
+  expect(slotsBack.length).toBe(slotsWide.length);
+  expect(slotsBack.every((slot) => slot.tile !== null && slot.lastWidth === tileW && slot.lastHeight === tileH)).toBe(true);
+
+  pool.releaseAll();
 });

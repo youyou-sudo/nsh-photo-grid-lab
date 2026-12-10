@@ -107,23 +107,43 @@ const FOCAL_BASE = 200;
 
 /** Parked pool slots move offscreen at opacity 0 instead of display: "none" (View.GONE),
  * because Android native <Image> views parked with display: "none" can stay stuck invisible
- * when later recycled for newly appearing tiles (e.g. restored leading photos at row 0). */
-const PARKED_STYLE: ImageStyle = {
-  position: "absolute",
-  left: 0,
-  top: 0,
-  width: 1,
-  height: 1,
-  opacity: 0,
-  transform: [{ translateX: -9999 }, { translateY: -9999 }],
-};
+ * when later recycled for newly appearing tiles (e.g. restored leading photos at row 0).
+ *
+ * Parked slots also preserve their laid-out tile `width`/`height` instead of shrinking to
+ * `1x1`: Android's native image loader downsamples newly bound `src` bitmaps to the view's
+ * current laid-out size, so recycling a `1x1` parked view before relayout causes newly
+ * appearing perimeter tiles during pinch to decode at ~3x3 px and stay blurry. */
+const parkedStyleCache = new Map<string, ImageStyle>();
+
+export function parkedStyle(width: number, height: number): ImageStyle {
+  const w = width > 0 ? width : FOCAL_BASE;
+  const h = height > 0 ? height : FOCAL_BASE;
+  const key = w + "x" + h;
+  let cached = parkedStyleCache.get(key);
+  if (cached === undefined) {
+    if (parkedStyleCache.size >= 64) parkedStyleCache.clear();
+    cached = {
+      position: "absolute",
+      left: 0,
+      top: 0,
+      width: w,
+      height: h,
+      opacity: 0,
+      transform: [{ translateX: -9999 }, { translateY: -9999 }],
+    };
+    parkedStyleCache.set(key, cached);
+  }
+  return cached;
+}
+
+const FOCAL_PARKED_STYLE = parkedStyle(FOCAL_BASE, FOCAL_BASE);
 
 /** The focal photograph's style, positioned and scaled purely on the compositor. */
 function focalStyle(focal: Focal): ImageStyle {
   const photo = photos[focal.index];
   const size = photo ? sizes[photo.source] : undefined;
   if (!photo || !size || !size.width || !size.height || focal.w <= 0 || focal.h <= 0) {
-    return PARKED_STYLE;
+    return FOCAL_PARKED_STYLE;
   }
   return {
     position: "absolute",
@@ -172,11 +192,14 @@ function makeChannel(initial: number) {
   };
 }
 
-interface PooledSlot {
+export interface PooledSlot {
   slotKey: string;
   tile: Tile | null;
   /** Last bound photo index, kept when parked so ImageView never clears to white. */
   lastIndex: number;
+  /** Last laid-out tile dimensions, kept when parked so Android never downsamples recycled slots to 1x1. */
+  lastWidth: number;
+  lastHeight: number;
   /** Bound READY quality tier (0=full, 1=256px WebP, 2=144px WebP, 3=72px WebP). */
   tier: number;
   /** Whether this slot currently holds a refCount on `(lastIndex, tier)`. */
@@ -187,7 +210,7 @@ interface PooledSlot {
  * Per-plane tile slot pool with zero-flash ready-tier binding, per-frame upgrade
  * budgeting, and LRU refCount lifecycle management.
  */
-function createSlotPool() {
+export function createSlotPool() {
   let slots: PooledSlot[] = [];
   let nextId = 0;
 
@@ -267,6 +290,8 @@ function createSlotPool() {
             slotKey: slot.slotKey,
             tile: match,
             lastIndex: match.index,
+            lastWidth: match.width,
+            lastHeight: match.height,
             tier: nextTier,
             retained: true,
           });
@@ -291,6 +316,8 @@ function createSlotPool() {
           slotKey: old.slotKey,
           tile,
           lastIndex: tile.index,
+          lastWidth: tile.width,
+          lastHeight: tile.height,
           tier: readyTier,
           retained: true,
         };
@@ -300,6 +327,8 @@ function createSlotPool() {
           slotKey: "s" + (nextId++),
           tile,
           lastIndex: tile.index,
+          lastWidth: tile.width,
+          lastHeight: tile.height,
           tier: readyTier,
           retained: true,
         });
@@ -308,7 +337,7 @@ function createSlotPool() {
 
     if (freeCursor < freeIdx.length) {
       if (plane.promoted) {
-        // Park unused slots with display: "none" during zoom and release their LRU refCounts.
+        // Park unused slots offscreen at opacity 0 (preserving tile size) and release their LRU refCounts.
         for (let i = freeCursor; i < freeIdx.length; i++) {
           const idx = freeIdx[i];
           const old = next[idx];
@@ -318,6 +347,8 @@ function createSlotPool() {
               slotKey: old.slotKey,
               tile: null,
               lastIndex: old.lastIndex,
+              lastWidth: old.tile.width,
+              lastHeight: old.tile.height,
               tier: old.tier,
               retained: false,
             };
@@ -355,10 +386,10 @@ function tileStyle(tile: Tile, opacity: number): ImageStyle {
     const photo = photos[tile.index];
     const size = photo ? sizes[photo.source] : undefined;
     if (!photo || !size || !size.width || !size.height || tile.width <= 0 || tile.height <= 0) {
-      // Never cache PARKED_STYLE for a Tile: on cold start before loadPhotos() finishes,
-      // tiles 0..17 are built in tileCache before sizes[] is ready; caching PARKED_STYLE
+      // Never cache parked style for a Tile: on cold start before loadPhotos() finishes,
+      // tiles 0..17 are built in tileCache before sizes[] is ready; caching it
       // would permanently hide them once scrolled back to the top.
-      return PARKED_STYLE;
+      return parkedStyle(tile.width, tile.height);
     }
     base = {
       position: "absolute",
@@ -387,7 +418,11 @@ function TileView(props: { slot: PooledSlot; opacity: number }) {
       src={srcFor(props.slot.tile ? props.slot.tile.index : props.slot.lastIndex, props.slot.tier)}
       placeholder={placeholderFor(props.slot.tile ? props.slot.tile.index : props.slot.lastIndex)}
       fadeDuration={0}
-      style={props.slot.tile ? tileStyle(props.slot.tile, props.opacity) : PARKED_STYLE}
+      style={
+        props.slot.tile
+          ? tileStyle(props.slot.tile, props.opacity)
+          : parkedStyle(props.slot.lastWidth, props.slot.lastHeight)
+      }
     />
   );
 }
