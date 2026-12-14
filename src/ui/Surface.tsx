@@ -1,6 +1,6 @@
 // The app surface: header, the gesture viewport and the chrome over it.
 
-import { platform, safeAreaInsets, Text, View } from "nsh";
+import { platform, safeAreaInsets, Text, token, View } from "nsh";
 import { DateHud } from "./DateHud";
 import { GestureHint } from "./GestureHint";
 import { Header } from "./Header";
@@ -12,8 +12,6 @@ import { Grid } from "../grid/Grid";
 import { announceSignal, engine, langSignal } from "../grid/engine";
 import { strings } from "../i18n";
 
-const PAPER = "#f8f7f4";
-
 /** The prototype's media query: each bottom offset lifted by the safe area. */
 function bottomOffset(base: number, inset: number, extra: number): number {
   return Math.max(base, inset + extra);
@@ -24,7 +22,7 @@ function Viewport() {
   return (
     <View
       ref={engine.attachMeasure}
-      style={{ flex: 1, position: "relative", overflow: "hidden", backgroundColor: PAPER }}
+      style={{ flex: 1, position: "relative", overflow: "hidden", backgroundColor: token("paper") }}
       onLayout={(e) => {
         engine.setViewport(e.bounds.size.width, e.bounds.size.height);
         engine.measureNow();
@@ -64,8 +62,8 @@ export function Surface() {
   engine.start();
   const insets = safeAreaInsets();
   return (
-    <View style={{ flex: 1, backgroundColor: PAPER }}>
-      <View style={{ flex: 1, backgroundColor: PAPER, paddingTop: insets().top }}>
+    <View style={{ flex: 1, backgroundColor: token("paper") }}>
+      <View style={{ flex: 1, backgroundColor: token("paper"), paddingTop: insets().top }}>
         <Header />
         <View style={{ flex: 1, position: "relative" }}>
           <Viewport />
@@ -94,12 +92,12 @@ export function Surface() {
 
 /** The phone-shaped surface on a desktop, the whole screen on a phone. */
 export function Frame(props: { children?: import("nsh").JSX.Element }) {
-  if (!platform.desktop) return <View style={{ flex: 1, backgroundColor: PAPER }}>{props.children}</View>;
+  if (!platform.desktop) return <View style={{ flex: 1, backgroundColor: token("paper") }}>{props.children}</View>;
   return (
     <View
       style={{
         flex: 1,
-        backgroundColor: "#eeedea",
+        backgroundColor: token("backdrop"),
         alignItems: "center",
         justifyContent: "center",
         paddingTop: 22,
@@ -117,14 +115,21 @@ export function Frame(props: { children?: import("nsh").JSX.Element }) {
           maxHeight: 908,
           borderRadius: 26,
           overflow: "hidden",
-          backgroundColor: PAPER,
-          boxShadow: "0 16px 55px rgba(38,39,36,0.06), 0 1px 0 rgba(255,255,255,0.7)",
+          backgroundColor: token("paper"),
+          boxShadow:
+            "0 16px 55px " + token("shadow-frame") + ", 0 1px 0 " + token("frame-highlight"),
         }}
       >
         {props.children}
       </View>
       <Text
-        style={{ fontSize: 11, color: "#858580", letterSpacing: 0.08, lineHeight: 20, textAlign: "center" }}
+        style={{
+          fontSize: 11,
+          color: token("text-help"),
+          letterSpacing: 0.08,
+          lineHeight: 20,
+          textAlign: "center",
+        }}
       >
         {strings(langSignal()).help}
       </Text>

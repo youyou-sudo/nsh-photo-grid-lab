@@ -1,12 +1,12 @@
 // The zoom dock: the two step buttons and the density slider between them.
 
-import { View } from "nsh";
+import { View, token } from "nsh";
 import type { GestureResponderEvent, ViewRef } from "nsh";
+import { Button } from "nsh/base";
 import { clamp } from "../grid/constants";
 import { engine, hudSignal, langSignal, zoomFillScale } from "../grid/engine";
 import { strings } from "../i18n";
 
-const ICON = "#33363c";
 /** Exact inner width of the slider slot: 246 - 2*6 (padding) - 2*40 (buttons) - 2*8 (gap). */
 const TRACK_WIDTH = 138;
 const THUMB_SIZE = 24;
@@ -14,12 +14,18 @@ const THUMB_TRAVEL = TRACK_WIDTH - THUMB_SIZE;
 /** Pure compositor translateX for the visual thumb, derived natively from zoomFillScale. */
 const zoomThumbX = zoomFillScale.mul(THUMB_TRAVEL);
 
+/** One of the five marks across the track. */
+function Tick() {
+  return (
+    <View style={{ width: 1, height: 5, borderRadius: 2, backgroundColor: token("tick"), opacity: 0.5 }} />
+  );
+}
+
 function StepButton(props: { cross: boolean; disabled: boolean; label: string; onPress: () => void }) {
   return (
-    <View
+    <Button
       onPress={props.onPress}
       disabled={props.disabled}
-      role="button"
       focusable
       accessibilityLabel={props.label}
       style={{
@@ -35,15 +41,27 @@ function StepButton(props: { cross: boolean; disabled: boolean; label: string; o
     >
       <View style={{ width: 19, height: 19, alignItems: "center", justifyContent: "center" }}>
         <View
-          style={{ position: "absolute", width: 14, height: 1.6, borderRadius: 1, backgroundColor: ICON }}
+          style={{
+            position: "absolute",
+            width: 14,
+            height: 1.6,
+            borderRadius: 1,
+            backgroundColor: token("icon"),
+          }}
         />
         <If when={props.cross}>
           <View
-            style={{ position: "absolute", width: 1.6, height: 14, borderRadius: 1, backgroundColor: ICON }}
+            style={{
+              position: "absolute",
+              width: 1.6,
+              height: 14,
+              borderRadius: 1,
+              backgroundColor: token("icon"),
+            }}
           />
         </If>
       </View>
-    </View>
+    </Button>
   );
 }
 
@@ -115,9 +133,9 @@ export function ZoomDock(props: { bottom: number }) {
           paddingRight: 6,
           gap: 8,
           borderWidth: 1,
-          borderColor: "rgba(255,255,255,0.9)",
-          backgroundColor: "rgba(255,255,255,0.82)",
-          boxShadow: "0 6px 20px rgba(34,39,45,0.075)",
+          borderColor: token("hairline-dock"),
+          backgroundColor: token("glass-dock"),
+          boxShadow: "0 6px 20px " + token("shadow-dock"),
         }}
       >
         <StepButton
@@ -150,7 +168,7 @@ export function ZoomDock(props: { bottom: number }) {
               top: 18.5,
               height: 3,
               borderRadius: 4,
-              backgroundColor: "#d6d9df",
+              backgroundColor: token("track"),
               pointerEvents: "none",
             }}
           >
@@ -159,7 +177,7 @@ export function ZoomDock(props: { bottom: number }) {
                 width: TRACK_WIDTH,
                 height: 3,
                 borderRadius: 4,
-                backgroundColor: "#646c77",
+                backgroundColor: token("track-fill"),
                 transformOrigin: "0 50%",
                 transform: [{ scaleX: zoomFillScale }],
               }}
@@ -178,11 +196,11 @@ export function ZoomDock(props: { bottom: number }) {
               pointerEvents: "none",
             }}
           >
-            <View style={{ width: 1, height: 5, borderRadius: 2, backgroundColor: "#878d96", opacity: 0.5 }} />
-            <View style={{ width: 1, height: 5, borderRadius: 2, backgroundColor: "#878d96", opacity: 0.5 }} />
-            <View style={{ width: 1, height: 5, borderRadius: 2, backgroundColor: "#878d96", opacity: 0.5 }} />
-            <View style={{ width: 1, height: 5, borderRadius: 2, backgroundColor: "#878d96", opacity: 0.5 }} />
-            <View style={{ width: 1, height: 5, borderRadius: 2, backgroundColor: "#878d96", opacity: 0.5 }} />
+            <Tick />
+            <Tick />
+            <Tick />
+            <Tick />
+            <Tick />
           </View>
           {/* Visual thumb: pure RenderNode translateX (zero requestLayout during drag/pinch). */}
           <View
@@ -194,9 +212,10 @@ export function ZoomDock(props: { bottom: number }) {
               height: THUMB_SIZE,
               borderRadius: 12,
               borderWidth: 1,
-              borderColor: "#ffffff",
-              backgroundColor: "#ffffff",
-              boxShadow: "0 1px 5px rgba(17,17,17,0.267), 0 2px 7px rgba(51,51,51,0.067)",
+              borderColor: token("thumb"),
+              backgroundColor: token("thumb"),
+              boxShadow:
+                "0 1px 5px " + token("shadow-thumb-1") + ", 0 2px 7px " + token("shadow-thumb-2"),
               pointerEvents: "none",
               transform: [{ translateX: zoomThumbX }],
             }}

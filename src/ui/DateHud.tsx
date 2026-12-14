@@ -1,7 +1,7 @@
 // The floating date pill over the grid; isolated in its own fixed-size hardware layer
 // so date text updates never trigger measure/layout on the main photo grid tree.
 
-import { Text, View } from "nsh";
+import { Text, token, View } from "nsh";
 import { hudSignal } from "../grid/engine";
 
 export function DateHud() {
@@ -17,10 +17,10 @@ export function DateHud() {
         justifyContent: "center",
         borderRadius: 20,
         overflow: "hidden",
-        backgroundColor: "rgba(255,255,255,0.84)",
+        backgroundColor: token("glass-hud"),
         borderWidth: 1,
-        borderColor: "rgba(255,255,255,0.72)",
-        boxShadow: "0 3px 16px rgba(17,17,17,0.031)",
+        borderColor: token("hairline-pill"),
+        boxShadow: "0 3px 16px " + token("shadow-hud"),
         pointerEvents: "none",
         opacity: hudSignal().morphing ? 0 : 1,
         transform: [{ perspective: 1000 }, { translateY: hudSignal().morphing ? -5 : 0 }],
@@ -39,7 +39,7 @@ export function DateHud() {
           fontWeight: 600,
           letterSpacing: -0.2,
           fontVariant: ["tabular-nums"],
-          color: "#17191e",
+          color: token("ink"),
         }}
       >
         {hudSignal().dateText}

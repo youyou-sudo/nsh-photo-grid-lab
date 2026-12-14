@@ -1,6 +1,6 @@
 // The one-time gesture hint above the dock.
 
-import { Text, View } from "nsh";
+import { Text, token, View } from "nsh";
 import { hintSignal, langSignal } from "../grid/engine";
 import { strings } from "../i18n";
 
@@ -27,10 +27,10 @@ export function GestureHint(props: { bottom: number }) {
           paddingLeft: 12,
           paddingRight: 12,
           borderRadius: 18,
-          backgroundColor: "rgba(255,255,255,0.76)",
+          backgroundColor: token("glass-hint"),
         }}
       >
-        <Text style={{ fontSize: 11, color: "#62656c" }}>{strings(langSignal()).hint}</Text>
+        <Text style={{ fontSize: 11, color: token("text-hint") }}>{strings(langSignal()).hint}</Text>
       </View>
     </View>
   );

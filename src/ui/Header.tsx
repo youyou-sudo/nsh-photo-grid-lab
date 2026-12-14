@@ -1,12 +1,9 @@
 // The title, the summary row, the demo pill and the language toggle.
 
-import { Text, View } from "nsh";
+import { Text, View, token } from "nsh";
+import { Button } from "nsh/base";
 import { engine, hudSignal, langSignal, playingSignal } from "../grid/engine";
 import { strings } from "../i18n";
-
-const INK = "#17191e";
-const MUTED = "#88898e";
-const BLUE = "#1677ff";
 
 /** The play triangle (or the stop square) beside the demo label. */
 function PlayIcon() {
@@ -23,21 +20,20 @@ function PlayIcon() {
             borderLeftWidth: 10,
             borderTopColor: "transparent",
             borderBottomColor: "transparent",
-            borderLeftColor: INK,
+            borderLeftColor: token("ink"),
           }}
         />
       }
     >
-      <View style={{ width: 9, height: 9, borderRadius: 1, backgroundColor: BLUE }} />
+      <View style={{ width: 9, height: 9, borderRadius: 1, backgroundColor: token("brand") }} />
     </If>
   );
 }
 
 function DemoButton() {
   return (
-    <View
+    <Button
       onPress={() => engine.demo()}
-      role="button"
       focusable
       accessibilityLabel={strings(langSignal()).demo}
       style={{
@@ -51,9 +47,9 @@ function DemoButton() {
         paddingRight: 14,
         borderRadius: 25,
         borderWidth: 1,
-        borderColor: "#ffffff",
-        backgroundColor: "rgba(255,255,255,0.72)",
-        boxShadow: "0 3px 12px rgba(34,36,45,0.024)",
+        borderColor: token("thumb"),
+        backgroundColor: token("glass-pill"),
+        boxShadow: "0 3px 12px " + token("shadow-pill"),
         transitionProperty: "transform",
         transitionDuration: 180,
       }}
@@ -64,28 +60,27 @@ function DemoButton() {
         style={{
           fontSize: 13,
           fontWeight: 500,
-          color: playingSignal() ? BLUE : INK,
+          color: playingSignal() ? token("brand") : token("ink"),
         }}
       >
         {playingSignal() ? strings(langSignal()).stop : strings(langSignal()).play}
       </Text>
-    </View>
+    </Button>
   );
 }
 
 function LangToggle() {
   return (
-    <View
+    <Button
       onPress={() => engine.toggleLang()}
-      role="button"
       focusable
       accessibilityLabel={langSignal() === "zh" ? "Switch to English" : "切换到中文"}
       style={{ paddingTop: 4, paddingBottom: 4, paddingLeft: 6, paddingRight: 6 }}
     >
-      <Text style={{ fontSize: 12, fontWeight: 500, color: MUTED }}>
+      <Text style={{ fontSize: 12, fontWeight: 500, color: token("text-muted") }}>
         {langSignal() === "zh" ? "EN" : "中文"}
       </Text>
-    </View>
+    </Button>
   );
 }
 
@@ -111,18 +106,18 @@ export function Header() {
             lineHeight: 39,
             letterSpacing: -1.3,
             fontWeight: 600,
-            color: INK,
+            color: token("ink"),
             marginBottom: 6,
           }}
         >
           {strings(langSignal()).heading}
         </Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
-          <Text style={{ fontSize: 13, color: MUTED, letterSpacing: 0.05 }}>
+          <Text style={{ fontSize: 13, color: token("text-muted"), letterSpacing: 0.05 }}>
             {strings(langSignal()).count}
           </Text>
-          <View style={{ width: 2, height: 2, borderRadius: 1, backgroundColor: "#aaaaaa" }} />
-          <Text style={{ fontSize: 13, color: MUTED, letterSpacing: 0.05, width: 100 }}>
+          <View style={{ width: 2, height: 2, borderRadius: 1, backgroundColor: token("dot") }} />
+          <Text style={{ fontSize: 13, color: token("text-muted"), letterSpacing: 0.05, width: 100 }}>
             {strings(langSignal()).density(hudSignal().columns)}
           </Text>
         </View>

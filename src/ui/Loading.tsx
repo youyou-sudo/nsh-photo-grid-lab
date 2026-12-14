@@ -1,6 +1,6 @@
 // The overlay covering the grid until the photographs are measured.
 
-import { Text, View } from "nsh";
+import { Text, token, View } from "nsh";
 import { langSignal, readySignal } from "../grid/engine";
 import { strings } from "../i18n";
 
@@ -17,7 +17,7 @@ export function Loading() {
         justifyContent: "center",
         flexDirection: "row",
         gap: 10,
-        backgroundColor: "#f8f7f4",
+        backgroundColor: token("paper"),
         pointerEvents: "none",
         display: readySignal() ? "none" : "flex",
         opacity: readySignal() ? 0 : 1,
@@ -31,15 +31,15 @@ export function Loading() {
           height: 14,
           borderRadius: 7,
           borderWidth: 1.5,
-          borderColor: "#dddddd",
-          borderTopColor: "#777777",
+          borderColor: token("spinner-track"),
+          borderTopColor: token("spinner"),
           animationName: readySignal() ? "none" : "spin",
           animationDuration: "0.9s",
           animationTimingFunction: "linear",
           animationIterationCount: "infinite",
         }}
       />
-      <Text style={{ fontSize: 13, color: "#86898e" }}>{strings(langSignal()).loading}</Text>
+      <Text style={{ fontSize: 13, color: token("text-loading") }}>{strings(langSignal()).loading}</Text>
     </View>
   );
 }
