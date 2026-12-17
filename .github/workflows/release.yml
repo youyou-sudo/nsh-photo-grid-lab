@@ -162,9 +162,11 @@ jobs:
           version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' nsh.json | head -n1)
           echo "cargo store before: $(du -sh "$HOME/.cargo/targets" 2>/dev/null | cut -f1)"
 
-          # Without --sign nsh writes an unsigned .app for devices and an ad hoc signed one for macOS
-          # and the simulator: enough to run locally and in a simulator, not to install on a device.
-          nsh package --target macos -o out/macos
+          # Without --sign nsh writes an unsigned .app for devices. Since nsh 0.10 the macOS app is
+          # unsigned too unless --sign is given, so pass `-` for an ad hoc signature; the simulator
+          # app stays ad hoc signed by default. Enough to run locally and in a simulator, not to
+          # install on a device.
+          nsh package --target macos --sign - -o out/macos
           nsh package --target ios -o out/ios
           nsh package --target ios-simulator -o out/ios-sim
           echo "cargo store after: $(du -sh "$HOME/.cargo/targets" 2>/dev/null | cut -f1)"
