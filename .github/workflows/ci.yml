@@ -45,6 +45,9 @@ jobs:
           "$HOME/.local/bin/nsh" --version
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      - name: Type check
+        run: nsh check
+
       - name: Run the tests
         run: nsh test
 
