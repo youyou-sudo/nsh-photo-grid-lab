@@ -92,6 +92,8 @@ export function summarize(
  */
 export function recordFrame(durationMs: number, computeMs: number, info: FrameInfo): void {
   if (!metricsEnabled()) return;
+  // Setting the global after startup still brings the overlay up.
+  if (!debugSignal()) debugSignal.set(true);
   durations.push(durationMs);
   if (durations.length > WINDOW_FRAMES) durations.shift();
   if (computeMs > 0) {

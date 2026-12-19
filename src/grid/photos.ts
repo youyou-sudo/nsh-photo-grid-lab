@@ -1,7 +1,7 @@
 // The 28 bundled photographs (4 quality tiers), ready bitmask, fallback chain,
 // epoch-guarded center-first decode queue, and ref-counted hysteresis LRU cache.
 
-import { Image, type ImageAsset, type PixelSize } from "nsh";
+import { Image, signal, type ImageAsset, type PixelSize } from "nsh";
 import { COUNT, DAY_SIZE, clamp, mod } from "./constants";
 
 import photo00 from "../../assets/photos/photo-00.jpg";
@@ -311,6 +311,8 @@ export const sizes: PixelSize[] = [];
 
 /** Synchronous readiness bitmask per source (MASK_XS | MASK_S | MASK_M | MASK_ORIG). */
 export const readyMask = new Uint8Array(SOURCE_COUNT);
+/** Bumped whenever a heavy tier becomes ready: views read it to swap in sharper images. */
+export const tierReadySignal = signal(0);
 /** In-flight decode bitmask per source. */
 const loadingMask = new Uint8Array(SOURCE_COUNT);
 /** Active view binding refCount per (source * 4 + tier). Entries with refCount > 0 cannot be evicted. */
@@ -370,6 +372,10 @@ function markHeavyReady(src: number, tier: number): void {
   const bit = tierBit(tier);
   readyMask[src] |= bit;
   failedMask[src] &= ~bit;
+  // A success ends the retry streak: the attempt cap is for failing decodes only,
+  // so a tier that decodes, is evicted and is asked for again can decode again.
+  loadAttempts[lruKey(src, tier)] = 0;
+  tierReadySignal.set(tierReadySignal() + 1);
   if (tier <= TIER_M) {
     const key = lruKey(src, tier);
     const existing = heavyLru.get(key);
@@ -485,6 +491,8 @@ export function sweepHeavyLru(
     heavyLru.delete(key);
     heavyLruBytes = Math.max(0, heavyLruBytes - entry.bytes);
     readyMask[entry.src] &= ~tierBit(entry.tier);
+    // The entry is gone, so its retry streak is too: a later request may decode it again.
+    loadAttempts[key] = 0;
     evicted++;
   }
   return evicted;
@@ -554,11 +562,10 @@ function pumpDecodeQueue(): void {
     if ((readyMask[task.src] & bit) || (loadingMask[task.src] & bit)) {
       continue;
     }
-    const attemptKey = lruKey(task.src, task.tier);
-    if (loadAttempts[attemptKey] >= MAX_LOAD_ATTEMPTS) continue;
-    loadAttempts[attemptKey]++;
     const asset = assetForTier(task.src, task.tier);
     if (!asset) continue;
+    const attemptKey = lruKey(task.src, task.tier);
+    if (loadAttempts[attemptKey] >= MAX_LOAD_ATTEMPTS) continue;
 
     loadingMask[task.src] |= bit;
     activeLoads++;
@@ -571,6 +578,10 @@ function pumpDecodeQueue(): void {
       .catch(() => {
         loadingMask[task.src] &= ~bit;
         failedMask[task.src] |= bit;
+        // Only failures spend the retry budget.
+        loadAttempts[attemptKey]++;
+        // Let the views fall back to a lower ready tier now, not at the next frame.
+        onReadyListener?.();
       })
       .finally(() => {
         activeLoads--;
@@ -642,6 +653,23 @@ export const photoCacheTestApi = {
     return droppedStaleTasks;
   },
 };
+
+/** Puts one decode at the front of the queue, keeping what is already queued.
+ * The detail viewer uses it to get the sharpest tier of one photo now, without
+ * replacing the grid's own center-first schedule. */
+export function requestTierNow(photoIndex: number, tier: number): void {
+  const photo = photos[photoIndex];
+  if (!photo) return;
+  const bit = tierBit(tier);
+  if ((readyMask[photo.sourceId] & bit) || (loadingMask[photo.sourceId] & bit)) return;
+  const key = lruKey(photo.sourceId, tier);
+  // An explicit ask may spend one more attempt on a tier that failed before.
+  if (loadAttempts[key] >= MAX_LOAD_ATTEMPTS) loadAttempts[key] = 0;
+  const task: QueuedTask = { epoch: currentEpoch, src: photo.sourceId, tier, dist: -1, priority: -1 };
+  pendingQueue = pendingQueue.filter((queued) => queued.src !== task.src || queued.tier !== task.tier);
+  pendingQueue.unshift(task);
+  pumpDecodeQueue();
+}
 
 let loadPromise: Promise<void> | null = null;
 

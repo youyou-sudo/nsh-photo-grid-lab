@@ -12,6 +12,7 @@ import {
   PRIORITY_NEAR,
   PRIORITY_VISIBLE,
   TIER_M,
+  TIER_ORIG,
   advanceLoadEpoch,
   formatDate,
   getHeavyLruBytes,
@@ -20,6 +21,7 @@ import {
   loadPhotos,
   memoryBudget,
   photos,
+  requestTierNow,
   scheduleTierLoads,
   setOnTierReadyListener,
   sweepHeavyLru,
@@ -29,7 +31,7 @@ import {
 import { createState, type GridState, type Point, type Rect } from "./state";
 import { strings, type Lang } from "../i18n";
 import { metricsEnabled, recordFrame, toggleMetrics } from "../debug/performance";
-import { currentMotionPolicy, refreshMotionPolicy } from "../motion/policy";
+import { currentMotionPolicy } from "../motion/policy";
 import { scaleFromDistance, stepScale, zoomForScale } from "./input/pinch";
 import { scrollPoints, zoomDelta } from "./input/wheel";
 import { MIN_FLING_VELOCITY, STOP_VELOCITY, coastDistance, decayedVelocity, flingVelocity } from "./motion/fling";
@@ -43,7 +45,6 @@ import { DEMO_REST_MS, DEMO_TARGETS, DEMO_ZOOM_MS } from "./control/zoom";
 // imports elsewhere (and the tests) keep working.
 export { DECELERATION_RATE, MAX_FLING_VELOCITY, MIN_FLING_VELOCITY, STOP_VELOCITY, coastDistance } from "./motion/fling";
 export { STALE_RELEASE_MS, VELOCITY_WINDOW_MS, MIN_SAMPLE_GAP_MS, velocityTracker } from "./motion/velocity";
-export { clampPanX } from "./control/zoom";
 export { hasHiddenLeading } from "./control/restore";
 
 const EMPTY_FRAME: Frame = {
@@ -651,6 +652,9 @@ function clearPendingViewer(): void {
 export function openViewer(index: number): void {
   if (index < 0 || index >= photos.length) return;
   stopDemo();
+  // The viewer is the largest surface in the app: ask for the sharpest tier of
+  // this photo now instead of showing whatever the grid had ready.
+  requestTierNow(index, TIER_ORIG);
   viewerSignal.set(index);
   requestFrame();
 }
@@ -666,12 +670,18 @@ export function jumpToDate(day: number): void {
   if (!state.ready) return;
   const level = Math.round(state.z);
   const target = clamp(day * DAY_SIZE, 0, COUNT - 1);
+  clearPendingViewer();
+  // An explicit jump ends any pending wheel zoom instead of racing its timer.
+  clearTimeout(state.wheelTimer);
+  state.wheelTimer = 0;
   stopAnimation(true);
+  state.zoomSession = null;
   // An explicit jump wins over the leading records a pinch hid.
   if (hasHiddenLeading(state.drops, level)) state.drops = [0, 0, 0, 0, 0];
   state.scroll = clamp(layout(target, level, state.W, state.drops).y, 0, maxScrollNow());
   state.selection = { index: target, time: monotonicNow() };
-  // An explicit jump is not a scroll toward anything.
+  // An explicit jump is not a scroll toward anything; the latch follows the position.
+  noteScroll(state.scroll, 0);
   state.topIntent = false;
   announceSignal.set(t().jumpTo(formatDate(target, langSignal())));
   requestFrame();
@@ -863,13 +873,14 @@ function onTap(point: Point): void {
     return;
   }
   state.lastTap = { x: point.x, y: point.y, time: now };
+  // Any new tap ends the previous tap's pending open.
+  clearPendingViewer();
   const hit: Rect | null = hitTest(state.rects, point.x, point.y);
   if (hit) {
     state.selection = { index: hit.index, time: now };
     requestFrame();
     // The detail opens once the double-tap window has passed; a second tap
     // cancels it and zooms instead.
-    clearPendingViewer();
     pendingViewerTimer = setTimeout(() => {
       pendingViewerTimer = 0;
       openViewer(hit.index);
@@ -928,6 +939,8 @@ function touchCancel(e: GestureResponderEvent): void {
 
 function onWheel(e: WheelEvent): void {
   if (!state.ready) return;
+  // A wheel means the user moved on: no detail may open for the old tap.
+  clearPendingViewer();
   stopDemo();
   markInteracted();
   if (e.modifiers.control || e.modifiers.platform) {
@@ -987,6 +1000,8 @@ function step(direction: number): void {
 
 function onKeyDown(e: KeyEvent): void {
   if (!state.ready) return;
+  // A key means the user moved on: no detail may open for the old tap.
+  clearPendingViewer();
   const key = e.key;
   if (key === "+" || key === "=") { step(-1); return; }
   if (key === "-" || key === "_") { step(1); return; }
@@ -1138,7 +1153,6 @@ let started = false;
 function start(): void {
   if (started) return;
   started = true;
-  refreshMotionPolicy();
   initMemoryBudget();
   setOnTierReadyListener(() => requestFrame());
   loadPhotos().then(() => {

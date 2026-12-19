@@ -14,6 +14,7 @@ import {
   releaseTier,
   resolveReadyTier,
   retainTier,
+  tierReadySignal,
 } from "../grid/photos";
 import { placeholderFor, srcFor } from "../grid/Grid";
 import { chromeMs } from "../motion/transitions";
@@ -48,20 +49,25 @@ function ViewerPhoto(props: { index: number }) {
     );
   }
 
-  // The viewer is the largest surface in the app: ask for the sharpest tier.
-  const ready = resolveReadyTier(props.index, TIER_ORIG, true);
-  if (props.index !== heldIndex || ready !== heldTier) {
-    if (heldIndex >= 0) releaseTier(heldIndex, heldTier);
-    retainTier(props.index, ready);
-    heldIndex = props.index;
-    heldTier = ready;
+  /** Binds the sharpest ready tier and keeps it retained. Reads the decode signal
+   * so a tier that finishes while the viewer is open swaps in. */
+  function bindTier(): number {
+    tierReadySignal();
+    const ready = resolveReadyTier(props.index, TIER_ORIG, true);
+    if (props.index !== heldIndex || ready !== heldTier) {
+      if (heldIndex >= 0) releaseTier(heldIndex, heldTier);
+      retainTier(props.index, ready);
+      heldIndex = props.index;
+      heldTier = ready;
+    }
+    return ready;
   }
 
   const box = viewerBox();
   const height = Math.min(box.h, box.w * photo.ratio);
   return (
     <Image
-      src={srcFor(props.index, ready)}
+      src={srcFor(props.index, bindTier())}
       placeholder={placeholderFor(props.index)}
       fadeDuration={0}
       style={{

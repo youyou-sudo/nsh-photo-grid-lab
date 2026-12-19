@@ -4,7 +4,7 @@ import { expect, open, test } from "nsh/test";
 import { computeFrame, type Frame, type Tile } from "./frame";
 import { createState, type GridState } from "./state";
 import { layout, maxScroll, geometry, pitchFor, dropFor, dropsFor, planeScale, Z_EPS } from "./layout";
-import { clampPanX, hasHiddenLeading } from "./engine";
+import { hasHiddenLeading } from "./engine";
 import { trackTop } from "./control/restore";
 import { LEVELS, gapFor } from "./constants";
 import { loadPhotos, photos, prefix, formatDate, assets, thumbAssets } from "./photos";
@@ -515,10 +515,11 @@ test("zoom promotes planes immediately and keeps bottom layer opaque while only 
 });
 
 /**
- * The panX the engine would be holding for a pinch that keeps record point (index, u)
- * at pivotX: the raw residual, bounded so the denser planeB still covers [0, W]. This is
- * engine.ts clampPanX() — the test cannot import it, so it states the same rule: only
- * planeB's coverage binds.
+ * The panX an earlier engine revision would have held for a pinch that keeps record
+ * point (index, u) at pivotX: the raw residual, bounded so the denser planeB still
+ * covers [0, W]. The engine now pins panX to 0 (see applyZoom), but this bound is
+ * still the honest fixture for the pitch-alignment test: it is the largest residual
+ * the column grid could absorb.
  */
 function heldPanX(pivotX: number, index: number, u: number, z: number, W: number, drops: readonly number[]): number {
   const a = Math.floor(z);
@@ -558,7 +559,7 @@ test("9 <-> 13 crossfade keeps grid lines pitch-aligned across the entire viewpo
   // Even for off-center pinches, vertical grid lines stay exact integer strides apart.
   // The state below is the one a pinch actually produces: the level drops come from the
   // pinch point, and panX is the residual the column grid cannot absorb, bounded so the
-  // denser planeB still covers [0, W] (engine.ts clampPanX). An out-of-range panX is not
+  // denser planeB still covers [0, W] (heldPanX). An out-of-range panX is not
   // a frame the engine can produce — computeFrame() would clamp planeB on its own, and
   // with planeA no longer held inside the viewport the two planes would part company. The
   // old fixture set panX = 0 in states that needed a clamp, and planeA was clamped back
@@ -748,25 +749,6 @@ test("the top restore follows the user's intent with a hysteresis latch", async 
   const held = trackTop(atRelease.atTop, atRelease.intent, 1, 0);
   expect(held.intent).toBe(true);
   expect(held.atTop).toBe(true);
-});
-
-test("clampPanX tapers smoothly to 0 near both integer ends (e.g. 9 -> 5 cols) with no horizontal snap", async () => {
-  await loadPhotos();
-  const W = 412;
-  const anchorIndex = 200;
-  const pivotX = W * 0.62;
-  const drops = dropsFor(anchorIndex, 0.5, pivotX, W);
-
-  // Crossing from 9 cols (z=3) down to 5 cols (z=2): panX must approach 0 smoothly near z=2
-  // so planeA never teleports horizontally when landing on z=2.
-  const panAt215 = clampPanX(28, anchorIndex, 2.15, W, drops);
-  const panAt206 = clampPanX(28, anchorIndex, 2.06, W, drops);
-  const panAt202 = clampPanX(28, anchorIndex, 2.02, W, drops);
-  const panAt200 = clampPanX(28, anchorIndex, 2.0, W, drops);
-  expect(Math.abs(panAt206)).toBeLessThan(Math.abs(panAt215));
-  expect(Math.abs(panAt202)).toBeLessThan(Math.abs(panAt206));
-  expect(Math.abs(panAt202)).toBeLessThan(3);
-  expect(panAt200).toBe(0);
 });
 
 test("zooming in across all levels never leaves blank gaps in the viewport", async () => {

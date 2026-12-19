@@ -20,12 +20,16 @@ import {
 import { frameSignal } from "./engine";
 import type { Focal, Frame, Plane, Ring, Tile } from "./frame";
 import {
+  MASK_M,
+  MASK_ORIG,
+  MASK_S,
   TIER_M,
   TIER_ORIG,
   TIER_XS,
   assetForTier,
   hasFailedTier,
   photos,
+  readyMask,
   releaseTier,
   resolveReadyTier,
   retainTier,
@@ -418,7 +422,12 @@ function tileStyle(tile: Tile, opacity: number): ImageStyle {
 function TileView(props: { slot: PooledSlot; opacity: number }) {
   const index = props.slot.tile ? props.slot.tile.index : props.slot.lastIndex;
   const photo = photos[index];
-  if (photo && hasFailedTier(photo.sourceId, TIER_XS)) {
+  // The flat placeholder is the last resort: only when no tier at all is ready.
+  if (
+    photo !== undefined
+    && hasFailedTier(photo.sourceId, TIER_XS)
+    && (readyMask[photo.sourceId] & (MASK_ORIG | MASK_M | MASK_S)) === 0
+  ) {
     const tile = props.slot.tile;
     const w = tile ? tile.width : props.slot.lastWidth;
     const h = tile ? tile.height : props.slot.lastHeight;

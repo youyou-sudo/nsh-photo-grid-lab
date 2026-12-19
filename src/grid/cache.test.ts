@@ -326,32 +326,69 @@ test("a failing heavy decode is retried a bounded number of times, then given up
     return Promise.reject(new Error("broken asset"));
   });
 
-  const index = 0;
-  const src = photos[index].sourceId;
-  const request = () => {
-    scheduleTierLoads(advanceLoadEpoch(), [
-      { photoIndex: index, tier: TIER_M, dist: 0, priority: PRIORITY_VISIBLE },
-    ]);
-  };
+  try {
+    const index = 0;
+    const src = photos[index].sourceId;
+    const request = () => {
+      scheduleTierLoads(advanceLoadEpoch(), [
+        { photoIndex: index, tier: TIER_M, dist: 0, priority: PRIORITY_VISIBLE },
+      ]);
+    };
 
-  request();
-  for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
-  expect(calls).toBe(1);
-  expect(hasFailedTier(src, TIER_M)).toBe(true);
+    request();
+    for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+    expect(calls).toBe(1);
+    expect(hasFailedTier(src, TIER_M)).toBe(true);
 
-  // A second ask spends the second attempt...
-  request();
-  for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
-  expect(calls).toBe(MAX_LOAD_ATTEMPTS);
+    // A second ask spends the second attempt...
+    request();
+    for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+    expect(calls).toBe(MAX_LOAD_ATTEMPTS);
 
-  // ...and every later ask is refused: a broken asset is not hammered.
-  request();
-  request();
-  for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
-  expect(calls).toBe(MAX_LOAD_ATTEMPTS);
+    // ...and every later ask is refused: a broken asset is not hammered.
+    request();
+    request();
+    for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+    expect(calls).toBe(MAX_LOAD_ATTEMPTS);
+  } finally {
+    photoCacheTestApi.setPrefetchImpl(null);
+    photoCacheTestApi.resetHeavyCache();
+  }
+});
 
-  photoCacheTestApi.setPrefetchImpl(null);
+test("a decoded tier that the LRU evicts can be decoded again", async () => {
+  await loadPhotos();
   photoCacheTestApi.resetHeavyCache();
+
+  let calls = 0;
+  const resolvers: Array<() => void> = [];
+  photoCacheTestApi.setPrefetchImpl(() => {
+    calls++;
+    return new Promise<void>((resolve) => { resolvers.push(resolve); });
+  });
+
+  try {
+    const index = 0;
+    const request = () => {
+      scheduleTierLoads(advanceLoadEpoch(), [
+        { photoIndex: index, tier: TIER_M, dist: 0, priority: PRIORITY_VISIBLE },
+      ]);
+    };
+
+    // Decode, evict, ask again - three times. The retry cap counts failures, not
+    // evictions, so every ask must reach the decoder.
+    for (let round = 0; round < 3; round++) {
+      request();
+      expect(calls).toBe(round + 1);
+      resolvers.shift()!();
+      await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+      sweepHeavyLru(0, 0);
+      expect(getHeavyLruBytes()).toBe(0);
+    }
+  } finally {
+    photoCacheTestApi.setPrefetchImpl(null);
+    photoCacheTestApi.resetHeavyCache();
+  }
 });
 
 test("records are cells over shared sources, with their date group", async () => {
