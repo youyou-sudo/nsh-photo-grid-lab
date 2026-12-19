@@ -1,8 +1,8 @@
 {
   "name": "Photo Grid Lab",
   "id": "io.github.youyousudo.photogridlab",
-  "version": "1.0.1",
-  "build": 2,
+  "version": "1.3.0",
+  "build": 5,
   "icon": {
     "android": { "foreground": "icon-android.png", "background": "#f8f7f4" },
     "macos": "icon.png",

@@ -1,0 +1,72 @@
+name: CI
+
+# Checks a pull request before it can merge: the test suite on Linux, and the web
+# build (the one target that needs no native toolchain).
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Debian 13 is small and new enough: the nsh Linux runtime needs glibc 2.39 and GTK 4.14+.
+    container: debian:trixie-slim
+    steps:
+      - name: Install the toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git unzip tar gzip xz-utils \
+            pkg-config build-essential libssl-dev \
+            libgtk-4-dev libpango1.0-dev libgdk-pixbuf-2.0-dev
+
+      - uses: actions/checkout@v4
+
+      # The test runner is native, so the same Rust toolchain the release builds use.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          "$HOME/.local/bin/nsh" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run the tests
+        run: nsh test
+
+  web:
+    name: Web build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: debian:trixie-slim
+    steps:
+      - name: Install the toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git tar gzip xz-utils
+
+      - uses: actions/checkout@v4
+
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          "$HOME/.local/bin/nsh" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Package the web app
+        run: nsh package --target web -o out
