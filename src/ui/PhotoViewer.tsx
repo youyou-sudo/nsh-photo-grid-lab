@@ -75,13 +75,12 @@ function ViewerPhoto(props: { index: number }) {
 }
 
 function ViewerBody(props: { index: number }) {
-  const t = strings(langSignal());
   return (
     <View
       // Claim the touches: the wall underneath must not zoom or scroll while open.
       onStartShouldSetResponder={() => true}
       onResponderTerminationRequest={() => false}
-      accessibilityLabel={t.viewer}
+      accessibilityLabel={strings(langSignal()).viewer}
       style={{
         position: "absolute",
         left: 0,
@@ -107,10 +106,12 @@ function ViewerBody(props: { index: number }) {
         <Button
           onPress={() => engine.closeViewer()}
           focusable
-          accessibilityLabel={t.back}
+          accessibilityLabel={strings(langSignal()).back}
           style={{ paddingTop: 6, paddingBottom: 6, paddingLeft: 8, paddingRight: 8 }}
         >
-          <Text style={{ fontSize: 13, fontWeight: 500, color: token("ink") }}>← {t.back}</Text>
+          <Text style={{ fontSize: 13, fontWeight: 500, color: token("ink") }}>
+            ← {strings(langSignal()).back}
+          </Text>
         </Button>
         <Text style={{ fontSize: 12, color: token("text-muted") }}>
           {formatDate(props.index, langSignal())}
@@ -128,7 +129,7 @@ function ViewerBody(props: { index: number }) {
           fontVariant: ["tabular-nums"],
         }}
       >
-        {t.photoOf(props.index + 1, photos.length)}
+        {strings(langSignal()).photoOf(props.index + 1, photos.length)}
       </Text>
     </View>
   );

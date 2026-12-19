@@ -29,6 +29,9 @@ test("the date pill opens the date navigator", async () => {
 
   // The panel walks the wall a day at a time and closes again.
   await app.press("label:后一天");
+  await app.waitFor("text:2026年9月27日");
+  // Both the pill and the panel followed the jump: the old date is gone.
+  expect(app.texts()).not.toContain("2026年9月26日");
   await app.press("label:完成");
   expect(app.texts()).not.toContain("完成");
 });

@@ -17,6 +17,7 @@ target/
 /dist/
 /build/
 /coverage/
+/out/
 *.tsbuildinfo
 
 # Editors and OS metadata

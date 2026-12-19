@@ -1,4 +1,8 @@
 // The date navigator: a panel under the date pill that walks the wall day by day.
+//
+// nsh is fine-grained: a component body runs once, and only signal reads inside
+// JSX expressions (or event handlers) update. So the panel reads hudSignal and
+// langSignal in the JSX, never into a body-level constant.
 
 import { Text, View, signal, token } from "nsh";
 import { Button } from "nsh/base";
@@ -10,7 +14,7 @@ import { strings } from "../i18n";
 /** Whether the date navigator panel is open. */
 export const datePanelSignal = signal(false);
 
-/** The day the wall's centre record belongs to. */
+/** The day the wall's centre record belongs to, read at call time. */
 export function currentDay(): number {
   return Math.floor(hudSignal().dateIndex / DAY_SIZE);
 }
@@ -41,13 +45,10 @@ function NavButton(props: { label: string; disabled: boolean; wide?: boolean; on
 }
 
 export function DatePicker() {
-  const day = currentDay();
-  const lang = langSignal();
-  const t = strings(lang);
   return (
     <View
       role="group"
-      accessibilityLabel={t.datePicker}
+      accessibilityLabel={strings(langSignal()).datePicker}
       style={{
         position: "absolute",
         top: 55,
@@ -66,22 +67,27 @@ export function DatePicker() {
       }}
     >
       <Text style={{ fontSize: 13, fontWeight: 600, color: token("ink"), textAlign: "center" }}>
-        {formatDate(day * DAY_SIZE, lang)}
+        {formatDate(currentDay() * DAY_SIZE, langSignal())}
       </Text>
       <View style={{ flexDirection: "row", gap: 6 }}>
         {/* Dates run backwards down the list: the previous day is the next records. */}
         <NavButton
-          label={t.previousDay}
-          disabled={day + 1 >= DAY_COUNT}
-          onPress={() => engine.jumpToDate(day + 1)}
+          label={strings(langSignal()).previousDay}
+          disabled={currentDay() + 1 >= DAY_COUNT}
+          onPress={() => engine.jumpToDate(currentDay() + 1)}
         />
         <NavButton
-          label={t.nextDay}
-          disabled={day <= 0}
-          onPress={() => engine.jumpToDate(day - 1)}
+          label={strings(langSignal()).nextDay}
+          disabled={currentDay() <= 0}
+          onPress={() => engine.jumpToDate(currentDay() - 1)}
         />
       </View>
-      <NavButton label={t.done} disabled={false} wide onPress={() => datePanelSignal.set(false)} />
+      <NavButton
+        label={strings(langSignal()).done}
+        disabled={false}
+        wide
+        onPress={() => datePanelSignal.set(false)}
+      />
     </View>
   );
 }
