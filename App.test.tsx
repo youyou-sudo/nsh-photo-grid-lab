@@ -18,3 +18,17 @@ test("the zoom-out control changes the density label", async () => {
   await app.waitFor("text:每行 5 张");
   expect(app.texts()).toContain("每行 5 张");
 });
+
+test("the date pill opens the date navigator", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("label:选择日期");
+  await app.press("label:选择日期");
+  await app.waitFor("text:前一天");
+  expect(app.texts()).toContain("后一天");
+  expect(app.texts()).toContain("完成");
+
+  // The panel walks the wall a day at a time and closes again.
+  await app.press("label:后一天");
+  await app.press("label:完成");
+  expect(app.texts()).not.toContain("完成");
+});

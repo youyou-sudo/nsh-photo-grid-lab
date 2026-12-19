@@ -261,7 +261,7 @@ test("tiles keep a stable identity while the visible window slides", async () =>
       // Every tile resolves to a real photograph, so no Image is left without src.
       const photo = photos[tile.index];
       expect(photo).not.toBe(undefined);
-      expect(assets[photo.source]).not.toBe(undefined);
+      expect(assets[photo.sourceId]).not.toBe(undefined);
     }
 
     // A cell shown by both frames keeps one identity, so its view is reused and

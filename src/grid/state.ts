@@ -23,7 +23,6 @@ export interface Animation {
   to: number;
   start: number;
   duration: number;
-  startPanX: number;
   resolve: (() => void) | null;
 }
 

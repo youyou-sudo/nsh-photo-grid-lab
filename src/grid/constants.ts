@@ -6,6 +6,12 @@ export const LEVELS: readonly number[] = [1, 3, 5, 9, 13];
 /** Photos in the grid. */
 export const COUNT = 864;
 
+/** Records per date group: the HUD shows one date per 18 records. */
+export const DAY_SIZE = 18;
+
+/** Date groups in the wall (48 at COUNT). */
+export const DAY_COUNT = Math.ceil(COUNT / DAY_SIZE);
+
 /** Gap between tiles, by column count. */
 export function gapFor(c: number): number {
   return c >= 9 ? 1 : 1.7;

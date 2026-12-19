@@ -14,6 +14,7 @@ import {
   View,
   cleanup,
   createAnimatedValue,
+  token,
   type ImageStyle,
 } from "nsh";
 import { frameSignal } from "./engine";
@@ -23,6 +24,7 @@ import {
   TIER_ORIG,
   TIER_XS,
   assetForTier,
+  hasFailedTier,
   photos,
   releaseTier,
   resolveReadyTier,
@@ -141,7 +143,7 @@ const FOCAL_PARKED_STYLE = parkedStyle(FOCAL_BASE, FOCAL_BASE);
 /** The focal photograph's style, positioned and scaled purely on the compositor. */
 function focalStyle(focal: Focal): ImageStyle {
   const photo = photos[focal.index];
-  const size = photo ? sizes[photo.source] : undefined;
+  const size = photo ? sizes[photo.sourceId] : undefined;
   if (!photo || !size || !size.width || !size.height || focal.w <= 0 || focal.h <= 0) {
     return FOCAL_PARKED_STYLE;
   }
@@ -164,17 +166,17 @@ function focalStyle(focal: Focal): ImageStyle {
   };
 }
 
-function srcFor(index: number, tier: number) {
+export function srcFor(index: number, tier: number) {
   const photo = photos[index];
   if (!photo) return undefined;
-  return assetForTier(photo.source, tier);
+  return assetForTier(photo.sourceId, tier);
 }
 
 /** Permanently resident 72px WebP placeholder so native <Image> never flashes white on src swap. */
-function placeholderFor(index: number) {
+export function placeholderFor(index: number) {
   const photo = photos[index];
   if (!photo) return undefined;
-  return assetForTier(photo.source, TIER_XS);
+  return assetForTier(photo.sourceId, TIER_XS);
 }
 
 /** Cached AnimatedValue channel that skips redundant native writes when unchanged. */
@@ -384,7 +386,7 @@ function tileStyle(tile: Tile, opacity: number): ImageStyle {
   let base = tileStyleCache.get(tile);
   if (base === undefined) {
     const photo = photos[tile.index];
-    const size = photo ? sizes[photo.source] : undefined;
+    const size = photo ? sizes[photo.sourceId] : undefined;
     if (!photo || !size || !size.width || !size.height || tile.width <= 0 || tile.height <= 0) {
       // Never cache parked style for a Tile: on cold start before loadPhotos() finishes,
       // tiles 0..17 are built in tileCache before sizes[] is ready; caching it
@@ -411,12 +413,37 @@ function tileStyle(tile: Tile, opacity: number): ImageStyle {
   return { ...base, opacity: alpha };
 }
 
-/** One photograph: a single leaf Image view with permanent TIER_XS placeholder. */
+/** One photograph: a single leaf Image view with permanent TIER_XS placeholder,
+ * or a flat placeholder box when even that tier failed to load. */
 function TileView(props: { slot: PooledSlot; opacity: number }) {
+  const index = props.slot.tile ? props.slot.tile.index : props.slot.lastIndex;
+  const photo = photos[index];
+  if (photo && hasFailedTier(photo.sourceId, TIER_XS)) {
+    const tile = props.slot.tile;
+    const w = tile ? tile.width : props.slot.lastWidth;
+    const h = tile ? tile.height : props.slot.lastHeight;
+    return (
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width: w > 0 ? w : FOCAL_BASE,
+          height: h > 0 ? h : FOCAL_BASE,
+          backgroundColor: token("secondary"),
+          opacity: props.opacity,
+          transform: [
+            { translateX: tile ? tile.left : -9999 },
+            { translateY: tile ? tile.top : -9999 },
+          ],
+        }}
+      />
+    );
+  }
   return (
     <Image
-      src={srcFor(props.slot.tile ? props.slot.tile.index : props.slot.lastIndex, props.slot.tier)}
-      placeholder={placeholderFor(props.slot.tile ? props.slot.tile.index : props.slot.lastIndex)}
+      src={srcFor(index, props.slot.tier)}
+      placeholder={placeholderFor(index)}
       fadeDuration={0}
       style={
         props.slot.tile

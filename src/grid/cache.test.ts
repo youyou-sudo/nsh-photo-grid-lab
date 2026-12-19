@@ -13,20 +13,27 @@ import {
   isHighSpeedPinch,
 } from "./engine";
 import {
+  HIGH_WATERMARK_BYTES,
   MASK_M,
   MASK_ORIG,
   MASK_S,
   MASK_XS,
   MAX_CONCURRENT_LOADS,
+  MAX_LOAD_ATTEMPTS,
+  PRIORITY_NEAR,
+  PRIORITY_VISIBLE,
   TIER_M,
   TIER_ORIG,
   TIER_S,
   TIER_XS,
   advanceLoadEpoch,
+  detectMemoryTier,
   estimateTierBytes,
   getHeavyLruBytes,
   getTierRefCount,
+  hasFailedTier,
   loadPhotos,
+  memoryBudget,
   photoCacheTestApi,
   photos,
   readyMask,
@@ -34,6 +41,8 @@ import {
   resolveReadyTier,
   retainTier,
   scheduleTierLoads,
+  sourceOf,
+  bundledCollection,
   sweepHeavyLru,
 } from "./photos";
 
@@ -72,13 +81,20 @@ test("pinch velocity gate blocks heavy decode during fast pinch and orders cente
   const W = 412;
   const H = 860;
   const drops = [0, 0, 0, 0, 0];
-  // Level 1 (3 cols -> TIER_M) requests are sorted strictly by distance from viewport center.
+  // Level 1 (3 cols -> TIER_M) requests: visible tiles first, then the preload
+  // pages; within a band, nearer the viewport center comes first.
   const reqs = buildCenterFirstRequests(1, 2000, W, H, drops);
   expect(reqs.length).toBeGreaterThan(10);
   for (let i = 1; i < reqs.length; i++) {
-    expect(reqs[i].dist).toBeGreaterThanOrEqual(reqs[i - 1].dist);
+    expect(reqs[i].priority).toBeGreaterThanOrEqual(reqs[i - 1].priority);
+    if (reqs[i].priority === reqs[i - 1].priority) {
+      expect(reqs[i].dist).toBeGreaterThanOrEqual(reqs[i - 1].dist);
+    }
     expect(reqs[i].tier).toBe(TIER_M);
   }
+  // The window really has both bands: on-screen tiles and the preload pages.
+  expect(reqs[0].priority).toBe(PRIORITY_VISIBLE);
+  expect(reqs.some((r) => r.priority === PRIORITY_NEAR)).toBe(true);
   // Dense levels (9/13 cols -> TIER_XS) need no heavy decode requests.
   expect(buildCenterFirstRequests(3, 2000, W, H, drops).length).toBe(0);
   expect(buildCenterFirstRequests(4, 2000, W, H, drops).length).toBe(0);
@@ -99,8 +115,8 @@ test("loadEpoch discards stale queued decode tasks before decoding", async () =>
   const distinctIndices: number[] = [];
   const seenSrc = new Set<number>();
   for (let i = 0; i < photos.length && distinctIndices.length < 8; i++) {
-    if (!seenSrc.has(photos[i].source)) {
-      seenSrc.add(photos[i].source);
+    if (!seenSrc.has(photos[i].sourceId)) {
+      seenSrc.add(photos[i].sourceId);
       distinctIndices.push(i);
     }
   }
@@ -108,7 +124,7 @@ test("loadEpoch discards stale queued decode tasks before decoding", async () =>
   const epoch1 = advanceLoadEpoch();
   scheduleTierLoads(
     epoch1,
-    distinctIndices.map((photoIndex, idx) => ({ photoIndex, tier: TIER_M, dist: idx })),
+    distinctIndices.map((photoIndex, idx) => ({ photoIndex, tier: TIER_M, dist: idx, priority: PRIORITY_VISIBLE })),
   );
   // Up to MAX_CONCURRENT_LOADS start immediately; remaining sit in pendingQueue.
   expect(startedCount).toBe(MAX_CONCURRENT_LOADS);
@@ -134,8 +150,8 @@ test("hysteresis LRU protects refCount > 0 entries and evicts oldest unreference
   const distinctIndices: number[] = [];
   const seenSrc = new Set<number>();
   for (let i = 0; i < photos.length && distinctIndices.length < 6; i++) {
-    if (!seenSrc.has(photos[i].source)) {
-      seenSrc.add(photos[i].source);
+    if (!seenSrc.has(photos[i].sourceId)) {
+      seenSrc.add(photos[i].sourceId);
       distinctIndices.push(i);
     }
   }
@@ -144,7 +160,7 @@ test("hysteresis LRU protects refCount > 0 entries and evicts oldest unreference
     photoCacheTestApi.markReadyForTest(idx, TIER_ORIG);
   }
   const totalBytes = getHeavyLruBytes();
-  const oneEntryBytes = estimateTierBytes(photos[distinctIndices[0]].source, TIER_ORIG);
+  const oneEntryBytes = estimateTierBytes(photos[distinctIndices[0]].sourceId, TIER_ORIG);
   expect(totalBytes).toBeGreaterThan(oneEntryBytes * 3);
 
   // Below high watermark -> no eviction.
@@ -160,8 +176,8 @@ test("hysteresis LRU protects refCount > 0 entries and evicts oldest unreference
   expect(evicted).toBeGreaterThan(0);
   expect(getHeavyLruBytes()).toBeLessThanOrEqual(totalBytes * 0.45);
 
-  const src0 = photos[distinctIndices[0]].source;
-  const src1 = photos[distinctIndices[1]].source;
+  const src0 = photos[distinctIndices[0]].sourceId;
+  const src1 = photos[distinctIndices[1]].sourceId;
   expect((readyMask[src0] & MASK_ORIG) !== 0).toBe(true);
   expect((readyMask[src1] & MASK_ORIG) === 0).toBe(true);
   expect((readyMask[src1] & (MASK_XS | MASK_S)) === (MASK_XS | MASK_S)).toBe(true);
@@ -197,8 +213,8 @@ test("tier-specific per-frame upgrade budgets and strict opacity boundary snappi
   photoCacheTestApi.resetHeavyCache();
   const seen = new Set<number>();
   for (let i = 0; i < photos.length && seen.size < 5; i++) {
-    if (!seen.has(photos[i].source)) {
-      seen.add(photos[i].source);
+    if (!seen.has(photos[i].sourceId)) {
+      seen.add(photos[i].sourceId);
       photoCacheTestApi.markReadyForTest(i, TIER_ORIG);
     }
   }
@@ -285,4 +301,78 @@ test("parked pinch pool slots preserve tile dimensions so recycled perimeter til
   expect(slotsBack.every((slot) => slot.tile !== null && slot.lastWidth === tileW && slot.lastHeight === tileH)).toBe(true);
 
   pool.releaseAll();
+});
+
+test("the memory tier picks decode-cache watermarks, normal when unknown", () => {
+  expect(detectMemoryTier(0)).toBe("normal");
+  expect(detectMemoryTier(1024 * 1024 * 1024)).toBe("low");
+  expect(detectMemoryTier(4 * 1024 * 1024 * 1024)).toBe("normal");
+  expect(detectMemoryTier(16 * 1024 * 1024 * 1024)).toBe("high");
+
+  expect(memoryBudget("low").highWatermark).toBeLessThan(memoryBudget("normal").highWatermark);
+  expect(memoryBudget("high").highWatermark).toBeGreaterThan(memoryBudget("normal").highWatermark);
+  expect(memoryBudget("low").lowWatermark).toBeLessThan(memoryBudget("low").highWatermark);
+  // The published defaults are the normal class.
+  expect(HIGH_WATERMARK_BYTES).toBe(memoryBudget("normal").highWatermark);
+});
+
+test("a failing heavy decode is retried a bounded number of times, then given up", async () => {
+  await loadPhotos();
+  photoCacheTestApi.resetHeavyCache();
+
+  let calls = 0;
+  photoCacheTestApi.setPrefetchImpl(() => {
+    calls++;
+    return Promise.reject(new Error("broken asset"));
+  });
+
+  const index = 0;
+  const src = photos[index].sourceId;
+  const request = () => {
+    scheduleTierLoads(advanceLoadEpoch(), [
+      { photoIndex: index, tier: TIER_M, dist: 0, priority: PRIORITY_VISIBLE },
+    ]);
+  };
+
+  request();
+  for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+  expect(calls).toBe(1);
+  expect(hasFailedTier(src, TIER_M)).toBe(true);
+
+  // A second ask spends the second attempt...
+  request();
+  for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+  expect(calls).toBe(MAX_LOAD_ATTEMPTS);
+
+  // ...and every later ask is refused: a broken asset is not hammered.
+  request();
+  request();
+  for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+  expect(calls).toBe(MAX_LOAD_ATTEMPTS);
+
+  photoCacheTestApi.setPrefetchImpl(null);
+  photoCacheTestApi.resetHeavyCache();
+});
+
+test("records are cells over shared sources, with their date group", async () => {
+  await loadPhotos();
+  expect(photos[0].id).toBe(0);
+  expect(photos[0].dateIndex).toBe(0);
+  expect(photos[17].dateIndex).toBe(0);
+  expect(photos[18].dateIndex).toBe(1);
+  // 864 records over 28 sources: many records share one source.
+  const first = photos[0].sourceId;
+  expect(photos.some((p) => p.sourceId === first && p.id !== 0)).toBe(true);
+
+  const source = sourceOf(first);
+  expect(source).not.toBe(undefined);
+  expect(source!.id).toBe(first);
+  expect(source!.tiers.length).toBe(4);
+  expect(source!.width).toBeGreaterThan(0);
+  expect(source!.height).toBeGreaterThan(0);
+
+  // The default collection is the bundled wall itself.
+  const collection = bundledCollection();
+  expect(collection.id).toBe("bundled");
+  expect(collection.photos).toBe(photos);
 });

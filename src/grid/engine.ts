@@ -2,20 +2,23 @@
 
 import { batch, createAnimatedValue, reduceMotion, signal } from "nsh";
 import type { GestureResponderEvent, KeyEvent, PinchEvent, ViewRef, WheelEvent } from "nsh";
-import { COUNT, LEVELS, clamp, mix } from "./constants";
+import { COUNT, DAY_SIZE, LEVELS, clamp, mix } from "./constants";
 import { computeFrame, hitTest, tilesHeldBack, type Frame } from "./frame";
 import { hasPendingTierUpgrades, setAllowTierUpgrades } from "./Grid";
-import { Z_EPS, dropsFor, geometry, layout, lowerBound, maxScroll, pitchFor, planeScale } from "./layout";
+import { Z_EPS, geometry, layout, lowerBound, maxScroll, pitchFor, planeScale } from "./layout";
 import {
-  HIGH_WATERMARK_BYTES,
   IDLE_SWEEP_DELAY_MS,
-  LOW_WATERMARK_BYTES,
   MAX_EVICTIONS_PER_SWEEP,
+  PRIORITY_NEAR,
+  PRIORITY_VISIBLE,
   TIER_M,
   advanceLoadEpoch,
   formatDate,
   getHeavyLruBytes,
+  getPendingLoadCount,
+  initMemoryBudget,
   loadPhotos,
+  memoryBudget,
   photos,
   scheduleTierLoads,
   setOnTierReadyListener,
@@ -25,63 +28,21 @@ import {
 } from "./photos";
 import { createState, type GridState, type Point, type Rect } from "./state";
 import { strings, type Lang } from "../i18n";
+import { metricsEnabled, recordFrame, toggleMetrics } from "../debug/performance";
+import { scaleFromDistance, stepScale, zoomForScale } from "./input/pinch";
+import { scrollPoints, zoomDelta } from "./input/wheel";
+import { MIN_FLING_VELOCITY, STOP_VELOCITY, coastDistance, decayedVelocity, flingVelocity } from "./motion/fling";
+import { velocityTracker } from "./motion/velocity";
+import { dropsForZoom, hasHiddenLeading, normalizedDrops, shouldRestoreAtTop } from "./control/restore";
+import { DEMO_REST_MS, DEMO_TARGETS, DEMO_ZOOM_MS } from "./control/zoom";
 
-/** How fast a coasting list slows down, per millisecond: the velocity is multiplied
- * by this for every millisecond that passes. 0.998 is what UIScrollView's normal
- * deceleration rate amounts to. Tunable: 0.990 stops in about a fifth of the
- * distance, 0.999 keeps going for ten times as long. */
-export const DECELERATION_RATE = 0.998;
-const DECELERATION_LOG = Math.log(DECELERATION_RATE);
-/** A release slower than this was not a flick, and the list does not coast. */
-export const MIN_FLING_VELOCITY = 50;
-/** A release faster than this is a finger that outran the digitizer. */
-export const MAX_FLING_VELOCITY = 16000;
-/** The coast is over below this: the list stops and the velocity is dropped. */
-export const STOP_VELOCITY = 15;
-/** How far back a release looks for the finger's speed. */
-export const VELOCITY_WINDOW_MS = 80;
-/** A finger that has not moved for this long before it lifts is at rest. */
-export const STALE_RELEASE_MS = 50;
-/** Two events closer together than this are one event: their distance says nothing. */
-export const MIN_SAMPLE_GAP_MS = 2;
-
-/**
- * How many points one line of a wheel's `deltaMode: "lines"` delta is worth.
- *
- * A notch of a mouse wheel is reported in lines, not points: on the Windows backend a
- * notch is 120 raw units, which the platform turns into 3 lines (its `lines_per_notch`,
- * 3 by default). A line is worth a different number of points to a scroll and to a zoom:
- *
- * - Scrolling keeps the platform's own convention, 16 points a line, so a notch moves
- *   the list as far as the platform's own scrolling would.
- * - Zooming reads a line as 33 points, which is nsh's own web runtime's rule for
- *   Ctrl + wheel (`e.deltaY * 33`). A Windows notch is then 3 * 33 = 99 points, and a
- *   browser reports one notch of a wheel as roughly 100 points, so one notch adds the
- *   same zoom level on the desktop as on the web (~0.6).
- */
-const SCROLL_POINTS_PER_LINE = 16;
-const ZOOM_POINTS_PER_LINE = 33;
-
-/** Zoom levels per octave of pinch scale: one doubling of the fingers' separation (or of a
- * trackpad pinch's reported scale) is worth 1.35 zoom levels. Shared by the touch path and
- * the trackpad path, so both gestures zoom alike. */
-const PINCH_GAIN = 1.35;
-/** The smallest cumulative scale a pinch may reach, so log2() stays finite when a backend
- * reports a step of -1 or less (the scale would collapse to zero or below). */
-const MIN_PINCH_SCALE = 0.01;
-
-/**
- * How far a coasting list travels in one step, in dp.
- *
- * The velocity is v(t) = v0 · rate^t with t in milliseconds, so the distance over a
- * step is the integral of that curve, v0 · (rate^dt − 1) / ln(rate). Taking v · dt
- * instead would answer almost the same question, but not quite: it makes the
- * distance depend on how long the step was, by about 2% between 60 Hz and 120 Hz.
- * This form does not, so a flick travels the same distance on either display.
- */
-export function coastDistance(v: number, dtMs: number, rate: number = DECELERATION_RATE): number {
-  return (v * (Math.pow(rate, dtMs) - 1)) / (Math.log(rate) * 1000);
-}
+// The engine keeps the state; the modules under input/, motion/ and control/ hold
+// the pure pieces. Everything they define that used to live here is re-exported so
+// imports elsewhere (and the tests) keep working.
+export { DECELERATION_RATE, MAX_FLING_VELOCITY, MIN_FLING_VELOCITY, STOP_VELOCITY, coastDistance } from "./motion/fling";
+export { STALE_RELEASE_MS, VELOCITY_WINDOW_MS, MIN_SAMPLE_GAP_MS, velocityTracker } from "./motion/velocity";
+export { clampPanX } from "./control/zoom";
+export { hasHiddenLeading, shouldRestoreAtTop } from "./control/restore";
 
 const EMPTY_FRAME: Frame = {
   planes: [],
@@ -98,6 +59,8 @@ const EMPTY_FRAME: Frame = {
 
 export interface Hud {
   dateText: string;
+  /** The record the date text was built from (exact within its day group). */
+  dateIndex: number;
   columns: number;
   canZoomOut: boolean;
   canZoomIn: boolean;
@@ -111,11 +74,16 @@ export const frameSignal = signal<Frame>(EMPTY_FRAME);
 /** The structural values the chrome around the grid reads (changes only on date/level/morph). */
 export const hudSignal = signal<Hud>({
   dateText: formatDate(0, "zh"),
+  dateIndex: 0,
   columns: 3,
   canZoomOut: true,
   canZoomIn: true,
   morphing: false,
 });
+/** The photo the detail overlay shows, or null when it is closed. */
+export const viewerSignal = signal<number | null>(null);
+/** Whether the wall has no records at all (a future empty collection). */
+export const emptySignal = signal(false);
 /** The slider's settled value, updated only when not actively pinching/animating so
  * native Slider never triggers relayouts mid-pinch. */
 export const zoomValueSignal = signal<number>(3);
@@ -182,11 +150,14 @@ function keepFrameAlive(): void {
   if (!state.raf) state.raf = requestAnimationFrame(tick);
 }
 
+/** The ease-out shape's constant: a bigger k leaves faster and settles harder. */
+const EASE_K = 8.2;
+/** The normalization that makes ease(1) exactly 1. */
+const EASE_BASE = 1 - (1 + EASE_K) * Math.exp(-EASE_K);
+
 /** The eased progress the animations use. */
 function ease(x: number): number {
-  const k = 8.2;
-  const base = 1 - (1 + k) * Math.exp(-k);
-  return (1 - (1 + k * x) * Math.exp(-k * x)) / base;
+  return (1 - (1 + EASE_K * x) * Math.exp(-EASE_K * x)) / EASE_BASE;
 }
 
 /** Pinch speed threshold (zoom levels/sec) above which Tier 0/1 decoding is gated off. */
@@ -209,31 +180,6 @@ export function computeInteractionPhase(
 /** Pure helper: true when active pinching exceeds HIGH_PINCH_VELOCITY (caps decoding to Tier 2). */
 export function isHighSpeedPinch(phase: InteractionPhase, zoomVelocity: number): boolean {
   return phase === "pinching" && Math.abs(zoomVelocity) > HIGH_PINCH_VELOCITY;
-}
-
-/** Pure helper: true when the current settled level still hides leading photos from the last zoom. */
-export function hasHiddenLeading(drops: readonly number[], level: number): boolean {
-  return level >= 0 && level < drops.length && drops[level] > 0;
-}
-
-/**
- * Pure helper: whether scrolling upward into/at the top (`scroll <= 0`, `scrollDelta < 0`)
- * should restore the leading photos hidden to keep the previous pinch centered.
- *
- * Triggers deterministically regardless of scroll speed (fast fling, slow drag,
- * wheel, or keyboard) whenever the current level actually has hidden leading photos.
- * Once restored, `drops` is zeroed so subsequent upward scrolls never update the list
- * again until a later zoom hides photos.
- */
-export function shouldRestoreAtTop(
-  drops: readonly number[],
-  level: number,
-  scroll: number,
-  scrollDelta: number,
-): boolean {
-  if (scroll > 0) return false;
-  if (scrollDelta >= 0) return false;
-  return hasHiddenLeading(drops, level);
 }
 
 /**
@@ -262,7 +208,8 @@ export function buildCenterFirstRequests(
     for (let i = start; i < end; i++) {
       const box = layout(i, 0, W, drops);
       const dy = (box.y + box.h * 0.5) - cy;
-      out.push({ photoIndex: i, tier, dist: Math.abs(dy) });
+      const onScreen = box.y + box.h >= scroll && box.y <= scroll + H;
+      out.push({ photoIndex: i, tier, dist: Math.abs(dy), priority: onScreen ? PRIORITY_VISIBLE : PRIORITY_NEAR });
     }
   } else {
     const pitch = pitchFor(level, W);
@@ -271,6 +218,8 @@ export function buildCenterFirstRequests(
     const r0 = Math.max(0, Math.floor(y0 / pitch));
     const r1 = Math.min(maxRow, Math.floor(y1 / pitch));
     for (let row = r0; row <= r1; row++) {
+      const rowTop = row * pitch;
+      const onScreen = rowTop + pitch >= scroll && rowTop <= scroll + H;
       const rowY = (row + 0.5) * pitch;
       const dy = rowY - cy;
       const rowBase = row * c + drop;
@@ -278,11 +227,11 @@ export function buildCenterFirstRequests(
         const i = rowBase + col;
         if (i >= COUNT) continue;
         const dx = (col + 0.5) * pitch - cx;
-        out.push({ photoIndex: i, tier, dist: Math.hypot(dx, dy) });
+        out.push({ photoIndex: i, tier, dist: Math.hypot(dx, dy), priority: onScreen ? PRIORITY_VISIBLE : PRIORITY_NEAR });
       }
     }
   }
-  out.sort((a, b) => a.dist - b.dist);
+  out.sort((a, b) => a.priority - b.priority || a.dist - b.dist);
   return out;
 }
 
@@ -293,6 +242,8 @@ let schedGated = false;
 /** Smoothed zoom velocity (levels/sec) tracked inside tick(). */
 let zoomVelocity = 0;
 let prevTickZ = 1;
+/** Duration of the last computeFrame(), in ms; reset every tick (debug sampling only). */
+let lastComputeMs = 0;
 /** Idle LRU sweep timer (cancelled immediately on any gesture/animation). */
 let idleSweepTimer = 0;
 
@@ -314,9 +265,10 @@ function scheduleIdleSweep(delayMs: number = IDLE_SWEEP_DELAY_MS): void {
       && state.drag === null
       && state.zoomSession === null
     ) {
-      const evicted = sweepHeavyLru(HIGH_WATERMARK_BYTES, LOW_WATERMARK_BYTES, MAX_EVICTIONS_PER_SWEEP);
+      const budget = memoryBudget();
+      const evicted = sweepHeavyLru(budget.highWatermark, budget.lowWatermark, MAX_EVICTIONS_PER_SWEEP);
       // If still above low watermark, spread remaining evictions across idle slices so UI never stalls.
-      if (evicted >= MAX_EVICTIONS_PER_SWEEP && getHeavyLruBytes() > LOW_WATERMARK_BYTES) {
+      if (evicted >= MAX_EVICTIONS_PER_SWEEP && getHeavyLruBytes() > budget.lowWatermark) {
         scheduleIdleSweep(50);
       }
     }
@@ -352,7 +304,10 @@ function updateDecodeScheduler(phase: InteractionPhase): void {
 
 function publish(now: number, phase: InteractionPhase): void {
   updateDecodeScheduler(phase);
+  const measuring = metricsEnabled();
+  const computeStart = measuring ? performance.now() : 0;
   const frame = computeFrame(state, now);
+  if (measuring) lastComputeMs = performance.now() - computeStart;
   state.rects = frame.rects;
   const busy = state.zoomSession !== null || state.animation !== null;
   const activeZoom = state.pinch !== null || (state.zoomSession !== null && state.zoomSession.kind === "range");
@@ -392,6 +347,7 @@ function publish(now: number, phase: InteractionPhase): void {
       if (structural) {
         hudSignal.set({
           dateText,
+          dateIndex,
           columns: nextColumns,
           canZoomOut,
           canZoomIn,
@@ -405,8 +361,14 @@ function publish(now: number, phase: InteractionPhase): void {
   }
 }
 
-/** Advances the time-smoothed crossfade alpha by `dt` seconds; returns true if still moving. */
-function stepFadeAlpha(dt: number): boolean {
+/** The last time the crossfade alpha advanced: it keeps its own clock so a VSync
+ * that reaches it twice (a touch commit, then tick) advances it once. */
+let lastFadeAt = 0;
+
+/** Advances the time-smoothed crossfade alpha towards its target; returns true if still moving. */
+function stepFadeAlpha(now: number): boolean {
+  const dt = lastFadeAt ? clamp((now - lastFadeAt) / 1000, 0.001, 0.033) : 0.001;
+  lastFadeAt = now;
   let fadeAlive = false;
   const fa = Math.floor(state.z);
   const ft = state.z - fa;
@@ -457,7 +419,7 @@ function commitTouchSameVsync(now: number, phase: InteractionPhase): void {
   zoomVelocity += (instVel - zoomVelocity) * 0.35;
   prevTickZ = state.z;
   cancelIdleSweep();
-  stepFadeAlpha(dt);
+  stepFadeAlpha(now);
   frameDirty = false;
   publish(now, phase);
   keepFrameAlive();
@@ -465,8 +427,10 @@ function commitTouchSameVsync(now: number, phase: InteractionPhase): void {
 
 function tick(now: number): void {
   state.raf = 0;
-  const dt = clamp((now - (state.lastFrame || now)) / 1000, 0.001, 0.033);
+  const rawDt = state.lastFrame ? now - state.lastFrame : 0;
+  const dt = clamp(rawDt / 1000, 0.001, 0.033);
   state.lastFrame = now;
+  lastComputeMs = 0;
 
   if (hasPendingPinch && state.pinch) {
     hasPendingPinch = false;
@@ -481,7 +445,7 @@ function tick(now: number): void {
     const a = state.animation;
     const done = now - a.start >= a.duration;
     const p = done ? 1 : ease(clamp((now - a.start) / a.duration, 0, 1));
-    applyZoom(done ? a.to : mix(a.from, a.to, p));
+    applyZoomValue(done ? a.to : mix(a.from, a.to, p));
     frameDirty = true;
     if (done) {
       state.animation = null;
@@ -509,9 +473,8 @@ function tick(now: number): void {
       // the frame, and the step moves the list by the exact integral of that curve.
       // Nothing here is per-frame, so a flick travels the same distance at 60 Hz and
       // at 120 Hz.
-      const decay = Math.pow(DECELERATION_RATE, dt * 1000);
       state.scroll += coastDistance(fling.v, dt * 1000);
-      fling.v *= decay;
+      fling.v = decayedVelocity(fling.v, dt * 1000);
       if (Math.abs(fling.v) < STOP_VELOCITY && state.scroll >= 0 && state.scroll <= bounds) {
         fling.v = 0;
         state.fling = null;
@@ -524,7 +487,7 @@ function tick(now: number): void {
 
   // Advance time-smoothed crossfade alpha at a capped rate so fast pinches or finger
   // jitter never cause abrupt opacity snapping / flickering.
-  const fadeAlive = stepFadeAlpha(dt);
+  const fadeAlive = stepFadeAlpha(now);
 
   // Track smoothed zoom velocity (levels/sec) for high-speed pinch gating.
   const instVel = Math.abs(state.z - prevTickZ) / dt;
@@ -564,6 +527,21 @@ function tick(now: number): void {
     state.lastFrame = 0;
     zoomVelocity = 0;
     scheduleIdleSweep();
+  }
+
+  if (rawDt > 0 && metricsEnabled()) {
+    const frame = frameSignal();
+    let tiles = 0;
+    for (const plane of frame.planes) tiles += plane.tiles.length;
+    recordFrame(rawDt, lastComputeMs, {
+      tiles,
+      planes: frame.planes.length,
+      images: tiles + (frame.focal ? 1 : 0),
+      pendingLoads: getPendingLoadCount(),
+      cacheBytes: getHeavyLruBytes(),
+      z: state.z,
+      phase,
+    });
   }
 }
 
@@ -608,14 +586,7 @@ function markInteracted(): void {
 function syncDrops(): void {
   const a = state.anchor;
   if (!a) return;
-  const next = dropsFor(a.index, a.u, clamp(a.point.x, 0, state.W), state.W);
-  // Keep the currently visible integer level's drop untouched so starting a zoom never
-  // shifts the grid horizontally on frame 0.
-  const settled = Math.round(state.z);
-  if (Math.abs(state.z - settled) <= Z_EPS && settled >= 0 && settled < next.length) {
-    next[settled] = state.drops[settled];
-  }
-  state.drops = next;
+  state.drops = dropsForZoom(a.index, a.u, clamp(a.point.x, 0, state.W), state.z, state.drops, state.W);
 }
 
 /**
@@ -624,10 +595,7 @@ function syncDrops(): void {
  * nothing is hidden at the current level.
  */
 function normalizeSettledDrops(level: number): void {
-  const active = level >= 0 && level < state.drops.length ? state.drops[level] : 0;
-  const next = [0, 0, 0, 0, 0];
-  if (active > 0) next[level] = active;
-  state.drops = next;
+  state.drops = normalizedDrops(state.drops, level);
 }
 
 /**
@@ -649,9 +617,55 @@ function restoreLeadingPhotos(): boolean {
   return true;
 }
 
+/** The timer that opens the detail overlay after the double-tap window. */
+let pendingViewerTimer = 0;
+
+function clearPendingViewer(): void {
+  if (pendingViewerTimer) {
+    clearTimeout(pendingViewerTimer);
+    pendingViewerTimer = 0;
+  }
+}
+
+/** Opens the detail overlay for a record. It only covers the wall: the zoom,
+ * scroll, drops and anchor are untouched, so closing it returns exactly where
+ * the viewer was opened. */
+export function openViewer(index: number): void {
+  if (index < 0 || index >= photos.length) return;
+  stopDemo();
+  viewerSignal.set(index);
+  requestFrame();
+}
+
+export function closeViewer(): void {
+  if (viewerSignal() === null) return;
+  viewerSignal.set(null);
+  requestFrame();
+}
+
+/** Jumps the list to the first record of `day`, keeping the zoom level. */
+export function jumpToDate(day: number): void {
+  if (!state.ready) return;
+  const level = Math.round(state.z);
+  const target = clamp(day * DAY_SIZE, 0, COUNT - 1);
+  stopAnimation(true);
+  // An explicit jump wins over the leading records a pinch hid.
+  if (hasHiddenLeading(state.drops, level)) state.drops = [0, 0, 0, 0, 0];
+  state.scroll = clamp(layout(target, level, state.W, state.drops).y, 0, maxScrollNow());
+  state.selection = { index: target, time: performance.now() };
+  announceSignal.set(t().jumpTo(formatDate(target, langSignal())));
+  requestFrame();
+}
+
+/** A duration for a chrome transition: 0 when the system asks for reduced motion. */
+export function motionMs(ms: number): number {
+  return reduceMotion() ? 0 : ms;
+}
+
 function beginZoom(point: Point, kind: string): void {
   stopAnimation();
   clearTimeout(state.wheelTimer);
+  clearPendingViewer();
   // 捏合开始时按锚点和手指位置算出每层级开头要去掉的张数（减法），使锚点图片在每一档都能停在手指中心；
   // 向上滑到顶部时会直接恢复这些被隐藏的图片，恢复后在下一次捏合隐藏前不再更新列表。
   state.anchor = makeAnchor(point);
@@ -662,41 +676,13 @@ function beginZoom(point: Point, kind: string): void {
   requestFrame();
 }
 
-/** Bounds panX so the denser planeB still covers [0, W] with no side gap, and smoothly
- * tapers panX to 0 as `t -> 0` as well as `t -> 1` so crossing any integer level (e.g.
- * 9 cols -> 5 cols) never snaps horizontally left or right. */
-export function clampPanX(rawPanX: number, anchorIndex: number, z: number, W: number, drops: readonly number[]): number {
-  const a = Math.floor(z);
-  const b = Math.min(a + 1, LEVELS.length - 1);
-  const t = z - a;
-  if (t <= Z_EPS || t >= 1 - Z_EPS || a === b) return 0;
-  const p = geometry(anchorIndex, z, W, drops);
-  const f = layout(anchorIndex, b, W, drops);
-  const { sx: sxB } = planeScale(b, a, b, t, W, p, f);
-  const lo = W - W * sxB + f.x * sxB - p.x;
-  const hi = f.x * sxB - p.x;
-  let bounded: number;
-  if (lo <= hi) {
-    bounded = clamp(rawPanX, lo, hi);
-  } else {
-    // lo > hi only at the numerical boundary of sxB < 1, where planeB is narrower than
-    // the viewport and no panX can make it cover. Blend across the facing endpoints so
-    // panX never teleports at that boundary or at an integer zoom crossing.
-    const u = clamp((t - 0.06) / 0.88, 0, 1);
-    const crossfade = u * u * (3 - 2 * u);
-    bounded = mix(lo, hi, crossfade);
-  }
-  // Smoothly taper panX to 0 near t = 0 (approaching the sparser level `a`), matching the
-  // natural squeeze to 0 near t = 1 so planeA lands flush at tx = 0 with zero horizontal snap.
-  if (t < 0.12) {
-    const s = t / 0.12;
-    const taper = s * s * (3 - 2 * s);
-    return bounded * taper;
-  }
-  return bounded;
+function applyZoom(value: number, point?: Point): void {
+  applyZoomValue(value, point);
+  requestFrame();
 }
 
-function applyZoom(value: number, point?: Point): void {
+/** The zoom itself, without the frame request: tick() is already inside a frame. */
+function applyZoomValue(value: number, point?: Point): void {
   state.z = clamp(value, 0, 4);
   const at = point ?? state.anchor?.point;
   if (state.anchor && at) {
@@ -708,13 +694,11 @@ function applyZoom(value: number, point?: Point): void {
     state.panX = 0;
     state.scroll = clamp(p.y + state.anchor.v * p.h - at.y, 0, maxScrollNow());
   }
-  requestFrame();
 }
 
 function animateTo(target: number, duration = 440): Promise<void> {
   const to = clamp(target, 0, 4);
   if (!state.anchor) beginZoom({ x: state.W * 0.5, y: state.H * 0.44 }, "control");
-  const startPanX = state.panX;
   stopAnimation();
   return new Promise<void>((resolve) => {
     state.animation = {
@@ -722,7 +706,6 @@ function animateTo(target: number, duration = 440): Promise<void> {
       to,
       start: performance.now(),
       duration: reduceMotion() ? 1 : duration,
-      startPanX,
       resolve,
     };
     state.zoomSession = null;
@@ -782,79 +765,10 @@ function pushPointers(e: GestureResponderEvent): void {
   for (const touch of e.changedTouches) state.pointers.set(touch.identifier, toLocal(touch));
 }
 
-/** The finger's last 80 ms: when it was and where it was. A release reads its speed
- * off the whole window by least squares, so one stalled sample just before the finger
- * lifts cannot take the fling away. A ring of numbers, so a drag allocates nothing. */
-const HISTORY_ROOM = 64;
-const historyAt = new Float64Array(HISTORY_ROOM);
-const historyY = new Float64Array(HISTORY_ROOM);
-let historyStart = 0;
-let historyLength = 0;
-
-function historyReset(): void {
-  historyStart = 0;
-  historyLength = 0;
-}
-
-/** Records one move, dropping the ones that arrived too close to the one before. */
-function historyRecord(at: number, y: number): void {
-  if (historyLength > 0) {
-    const last = (historyStart + historyLength - 1) % HISTORY_ROOM;
-    if (at - historyAt[last] < MIN_SAMPLE_GAP_MS) return;
-  }
-  const slot = (historyStart + historyLength) % HISTORY_ROOM;
-  historyAt[slot] = at;
-  historyY[slot] = y;
-  if (historyLength < HISTORY_ROOM) historyLength++;
-  else historyStart = (historyStart + 1) % HISTORY_ROOM;
-}
-
-/** The finger's speed in dp per second, in the direction the list scrolls, at a
- * release. Zero when the finger had stopped, or when the window holds too little to
- * tell a direction from a jitter. */
-function releaseVelocity(now: number): number {
-  // Only the window counts: older samples say nothing about the release.
-  while (historyLength > 0 && now - historyAt[historyStart] > VELOCITY_WINDOW_MS) {
-    historyStart = (historyStart + 1) % HISTORY_ROOM;
-    historyLength--;
-  }
-  if (historyLength < 2) return 0;
-  const newest = (historyStart + historyLength - 1) % HISTORY_ROOM;
-  if (now - historyAt[newest] > STALE_RELEASE_MS) return 0;
-
-  // Least squares: the slope of y against time over the window. Times are taken from
-  // the newest sample so the sums stay small.
-  const t0 = historyAt[newest];
-  let sumT = 0;
-  let sumY = 0;
-  let sumTT = 0;
-  let sumTY = 0;
-  for (let i = 0; i < historyLength; i++) {
-    const k = (historyStart + i) % HISTORY_ROOM;
-    const t = historyAt[k] - t0;
-    const y = historyY[k];
-    sumT += t;
-    sumY += y;
-    sumTT += t * t;
-    sumTY += t * y;
-  }
-  const n = historyLength;
-  const spread = n * sumTT - sumT * sumT;
-  if (spread <= 0) return 0;
-  // Milliseconds to seconds, and the list moves the other way from the finger.
-  return -((n * sumTY - sumT * sumY) / spread) * 1000;
-}
-
-/** The velocity tracker, so a test can drive it without a touch screen. */
-export const velocityTracker = {
-  reset: historyReset,
-  record: historyRecord,
-  release: releaseVelocity,
-};
-
 function touchStart(e: GestureResponderEvent): void {
   if (!state.ready) return;
   cancelIdleSweep();
+  clearPendingViewer();
   if (!state.originKnown) measureViewport();
   stopDemo();
   markInteracted();
@@ -868,8 +782,8 @@ function touchStart(e: GestureResponderEvent): void {
     const point = localOf(e);
     const now = performance.now();
     // A new finger, a new window: the samples of the last drag say nothing about it.
-    historyReset();
-    historyRecord(now, point.y);
+    velocityTracker.reset();
+    velocityTracker.record(now, point.y);
     dragMaxScroll = maxScrollNow();
     state.drag = {
       x: point.x,
@@ -887,9 +801,8 @@ function touchMove(e: GestureResponderEvent): void {
   const now = performance.now();
   lastInputAt = now;
   if (state.pinch && state.pointers.size >= 2) {
-    const ratio = Math.log2(Math.max(8, distancePoints()) / Math.max(8, state.pinch.distance));
     const c = centerPoints();
-    pendingPinchZ = state.pinch.z - ratio * PINCH_GAIN;
+    pendingPinchZ = zoomForScale(state.pinch.z, scaleFromDistance(state.pinch.distance, distancePoints()));
     pendingPinchX = c.x;
     pendingPinchY = c.y;
     if (now - lastTouchCommitAt >= TOUCH_COMMIT_COALESCE_MS) {
@@ -920,7 +833,7 @@ function touchMove(e: GestureResponderEvent): void {
     dragMaxScroll = maxScrollNow();
   }
   // The tracker keeps the window; the release reads the speed off all of it.
-  historyRecord(now, point.y);
+  velocityTracker.record(now, point.y);
   drag.y = point.y;
   drag.time = now;
   commitTouchSameVsync(now, "scrolling");
@@ -931,6 +844,7 @@ function onTap(point: Point): void {
   const last = state.lastTap;
   if (last && now - last.time < 300 && Math.hypot(point.x - last.x, point.y - last.y) < 12) {
     state.lastTap = null;
+    clearPendingViewer();
     beginZoom(point, "double-tap");
     void animateTo(state.z > 0.01 ? Math.max(0, Math.round(state.z) - 1) : 1, 450);
     return;
@@ -940,6 +854,13 @@ function onTap(point: Point): void {
   if (hit) {
     state.selection = { index: hit.index, time: now };
     requestFrame();
+    // The detail opens once the double-tap window has passed; a second tap
+    // cancels it and zooms instead.
+    clearPendingViewer();
+    pendingViewerTimer = setTimeout(() => {
+      pendingViewerTimer = 0;
+      openViewer(hit.index);
+    }, 300);
   }
 }
 
@@ -961,13 +882,13 @@ function touchEnd(e: GestureResponderEvent): void {
   const drag = state.drag;
   if (!drag) return;
   if (drag.moved) {
-    const raw = reduceMotion() ? 0 : releaseVelocity(performance.now());
+    const raw = reduceMotion() ? 0 : velocityTracker.release(performance.now());
     // Below the threshold the finger was not thrown, so the velocity is dropped. The
     // fling itself still has to exist: the overscroll spring rides on it to bring a
     // list that was dragged past an edge back to it.
     const fast = Math.abs(raw) >= MIN_FLING_VELOCITY;
     state.fling = {
-      v: fast ? clamp(raw, -MAX_FLING_VELOCITY, MAX_FLING_VELOCITY) : 0,
+      v: flingVelocity(raw),
       release: fast ? raw : 0,
     };
     requestFrame();
@@ -976,7 +897,7 @@ function touchEnd(e: GestureResponderEvent): void {
     onTap(point);
   }
   state.drag = null;
-  historyReset();
+  velocityTracker.reset();
 }
 
 function touchCancel(e: GestureResponderEvent): void {
@@ -984,7 +905,7 @@ function touchCancel(e: GestureResponderEvent): void {
   hasPendingPinch = false;
   state.pinch = null;
   state.drag = null;
-  historyReset();
+  velocityTracker.reset();
   const bounds = maxScrollNow();
   if (state.scroll < 0 || state.scroll > bounds) {
     state.fling = { v: 0, release: 0 };
@@ -1000,8 +921,7 @@ function onWheel(e: WheelEvent): void {
     if (!state.zoomSession || state.zoomSession.kind !== "wheel") beginZoom(e.position, "wheel");
     // Lines are normalized to points first, so one notch zooms as far on a native desktop
     // (lines) as it does in a browser (points); a points delta is used exactly as before.
-    const points = e.deltaMode === "lines" ? e.delta.y * ZOOM_POINTS_PER_LINE : e.delta.y;
-    applyZoom(state.z + clamp(points, -120, 120) * 0.006);
+    applyZoom(state.z + zoomDelta(e.delta.y, e.deltaMode));
     clearTimeout(state.wheelTimer);
     state.wheelTimer = setTimeout(settle, 160);
     return;
@@ -1013,8 +933,7 @@ function onWheel(e: WheelEvent): void {
   }
   stopAnimation(true);
   state.panX = 0;
-  const units = e.deltaMode === "lines" ? SCROLL_POINTS_PER_LINE : 1;
-  const delta = e.delta.y * units;
+  const delta = scrollPoints(e.delta.y, e.deltaMode);
   const rawNext = state.scroll + delta;
   state.scroll = clamp(rawNext, 0, maxScrollNow());
   if (shouldRestoreAtTop(state.drops, Math.round(state.z), rawNext, delta)) {
@@ -1043,8 +962,8 @@ function onPinch(e: PinchEvent): void {
   if (!Number.isFinite(e.delta)) return;
   // `delta` is how much the scale changed since the last event, so the scale since the
   // start is the product of the steps, never their sum.
-  pinchScale = Math.max(pinchScale * Math.max(1 + e.delta, MIN_PINCH_SCALE), MIN_PINCH_SCALE);
-  applyZoom(pinchZ - Math.log2(pinchScale) * PINCH_GAIN, e.position);
+  pinchScale = stepScale(pinchScale, e.delta);
+  applyZoom(zoomForScale(pinchZ, pinchScale), e.position);
 }
 
 function step(direction: number): void {
@@ -1081,7 +1000,16 @@ function onKeyDown(e: KeyEvent): void {
     requestFrame();
     return;
   }
+  if (key === "d") {
+    // Dev tool: toggles the performance overlay (inert until something draws it).
+    toggleMetrics();
+    return;
+  }
   if (key === "Escape") {
+    if (viewerSignal() !== null) {
+      closeViewer();
+      return;
+    }
     stopDemo();
     clearTimeout(state.wheelTimer);
     if (state.zoomSession) settle();
@@ -1110,7 +1038,7 @@ async function runDemo(): Promise<void> {
   playingSignal.set(true);
   markInteracted();
   const focus = makeAnchor({ x: state.W * 0.5, y: state.H * 0.44 });
-  for (const target of [2, 3, 4, 3, 2, 1, 0, 1]) {
+  for (const target of DEMO_TARGETS) {
     if (!state.demoPlaying || token !== state.demoToken) break;
     const point = { x: state.W * 0.5, y: state.H * 0.44 };
     beginZoom(point, "demo");
@@ -1121,9 +1049,9 @@ async function runDemo(): Promise<void> {
       state.anchor.point = point;
       syncDrops();
     }
-    await animateTo(target, 760);
+    await animateTo(target, DEMO_ZOOM_MS);
     if (!state.demoPlaying || token !== state.demoToken) break;
-    await sleep(reduceMotion() ? 350 : 400);
+    await sleep(reduceMotion() ? 350 : DEMO_REST_MS);
   }
   if (token === state.demoToken) stopDemo();
 }
@@ -1197,15 +1125,18 @@ let started = false;
 function start(): void {
   if (started) return;
   started = true;
+  initMemoryBudget();
   setOnTierReadyListener(() => requestFrame());
   loadPhotos().then(() => {
     state.ready = true;
     state.scroll = layout(216, 1, state.W, state.drops).y;
+    emptySignal.set(photos.length === 0);
     batch(() => { readySignal.set(true); });
     requestFrame();
   }).catch((error: unknown) => {
     console.error("photo grid: could not size the photos", error);
     state.ready = true;
+    emptySignal.set(true);
     readySignal.set(true);
     requestFrame();
   });
@@ -1235,6 +1166,9 @@ export const engine = {
   onRangeEnd,
   demo(): void { void runDemo(); },
   toggleLang,
+  openViewer,
+  closeViewer,
+  jumpToDate,
   isReady(): boolean { return state.ready; },
   photoCount(): number { return photos.length || COUNT; },
   demoRun(): number { return demoRun; },

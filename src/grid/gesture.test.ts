@@ -16,10 +16,10 @@
 
 import { expect, test } from "nsh/test";
 import type { GestureResponderEvent } from "nsh";
-import { engine } from "./engine";
+import { engine, velocityTracker, viewerSignal } from "./engine";
 import { computeFrame } from "./frame";
-import { LEVELS } from "./constants";
-import { geometry, layout, pitchFor } from "./layout";
+import { DAY_SIZE, LEVELS } from "./constants";
+import { geometry, layout, maxScroll, pitchFor } from "./layout";
 import type { GridState, Rect } from "./state";
 const W = 440;
 const H = 700;
@@ -312,7 +312,15 @@ test("a fast fling to the top restores the dropped photos once, then stops updat
   }
   expect(s.scroll).toBeGreaterThan(0);
 
-  // One finger moves down: the list goes up. 30 dp every 9 ms is well past 800 dp/s.
+  // Start near the top: a coast travels about half its release velocity in dp,
+  // so from far down the list a ~1000 dp/s flick can stop short of the top and
+  // the fling would never get there. From 500 dp (240 dp of drag below), even a
+  // release at the 800 dp/s threshold travels 400 dp and crosses the top.
+  s.scroll = 500;
+
+  // One finger moves down: the list goes up. The moves are real, but the release
+  // speed is made deterministic: on a loaded machine setTimeout(9) can stretch to
+  // tens of ms, and the tracker would read a much slower finger than the drag was.
   const x = W * 0.5;
   let y = H * 0.6;
   engine.touchStart(touch({ id: 3, x, y }));
@@ -321,6 +329,10 @@ test("a fast fling to the top restores the dropped photos once, then stops updat
     y += 30;
     engine.touchMove(touch({ id: 3, x, y }));
   }
+  // A clean 1000 dp/s window ending 10 ms before the release: 10 dp every 10 ms.
+  velocityTracker.reset();
+  const at = performance.now();
+  for (let i = 0; i < 6; i++) velocityTracker.record(at - 60 + i * 10, y - 60 + i * 10);
   engine.touchEnd(touch({ id: 3, x, y }));
   if (s.fling === null) throw new Error("the release did not fling");
   const release = s.fling.release;
@@ -426,4 +438,46 @@ test("button zoom from 9 cols to 5 cols keeps panX at 0 with zero horizontal swa
   expect(frames).toBeLessThan(300);
   expect(Math.round(s.z)).toBe(2);
   expect(maxAbsPanX).toBe(0);
+});
+
+test("jumping to a date keeps the zoom level and lands on that day's first record", async () => {
+  const s = await fresh();
+  s.z = 3;
+  s.drops = [0, 0, 0, 2, 0];
+  s.scroll = layout(216, 3, W, s.drops).y;
+
+  engine.jumpToDate(10);
+  const target = 10 * DAY_SIZE;
+  // The jump gives the hidden leading records back and lands on the day.
+  expect(s.drops).toEqual([0, 0, 0, 0, 0]);
+  expect(s.z).toBe(3);
+  expect(Math.abs(s.scroll - layout(target, 3, W, s.drops).y)).toBeLessThan(1e-6);
+  // The landed record carries the tap ring, so the eye finds it.
+  expect(s.selection.index).toBe(target);
+
+  // The last day is clamped into the list, never past it.
+  engine.jumpToDate(9999);
+  expect(Math.abs(s.scroll - maxScroll(W, H, 3, s.drops))).toBeLessThan(1e-6);
+});
+
+test("the photo viewer opens and closes without touching the wall's position", async () => {
+  const s = await fresh();
+  s.z = 2.5;
+  s.scroll = 1234.5;
+  s.drops = [0, 0, 1, 0, 0];
+  s.panX = 0;
+  const anchor = { index: 40, u: 0.5, v: 0.5, point: { x: 100, y: 200 } };
+  s.anchor = anchor;
+
+  engine.openViewer(40);
+  expect(viewerSignal()).toBe(40);
+  engine.closeViewer();
+  expect(viewerSignal()).toBe(null);
+
+  // Exactly where it was: the viewer is an overlay, not a navigation.
+  expect(s.z).toBe(2.5);
+  expect(s.scroll).toBe(1234.5);
+  expect(s.drops).toEqual([0, 0, 1, 0, 0]);
+  expect(s.anchor).toBe(anchor);
+  expect(s.panX).toBe(0);
 });

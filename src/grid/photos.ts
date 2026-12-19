@@ -2,7 +2,7 @@
 // epoch-guarded center-first decode queue, and ref-counted hysteresis LRU cache.
 
 import { Image, type ImageAsset, type PixelSize } from "nsh";
-import { COUNT, clamp, mod } from "./constants";
+import { COUNT, DAY_SIZE, clamp, mod } from "./constants";
 
 import photo00 from "../../assets/photos/photo-00.jpg";
 import photo02 from "../../assets/photos/photo-02.jpg";
@@ -167,9 +167,59 @@ export const MASK_S = 2;
 export const MASK_M = 4;
 export const MASK_ORIG = 8;
 
-/** Hysteresis byte watermarks for heavy tiers (Tier 0 full-res + Tier 1 256px WebP). */
-export const HIGH_WATERMARK_BYTES = 48 * 1024 * 1024;
-export const LOW_WATERMARK_BYTES = 32 * 1024 * 1024;
+/** The device's memory class, decided once at startup. */
+export type MemoryTier = "low" | "normal" | "high";
+
+/** The heavy-tier cache budget for one memory class. */
+export interface MemoryBudget {
+  highWatermark: number;
+  lowWatermark: number;
+}
+
+/** Hysteresis byte watermarks for heavy tiers (Tier 0 full-res + Tier 1 256px WebP),
+ * per memory class. These are decode-cache budgets, not limits on the whole app. */
+const MEMORY_BUDGETS: Record<MemoryTier, MemoryBudget> = {
+  low: { highWatermark: 24 * 1024 * 1024, lowWatermark: 16 * 1024 * 1024 },
+  normal: { highWatermark: 48 * 1024 * 1024, lowWatermark: 32 * 1024 * 1024 },
+  high: { highWatermark: 96 * 1024 * 1024, lowWatermark: 64 * 1024 * 1024 },
+};
+
+/** The normal-class watermarks (kept as the documented defaults). */
+export const HIGH_WATERMARK_BYTES = MEMORY_BUDGETS.normal.highWatermark;
+export const LOW_WATERMARK_BYTES = MEMORY_BUDGETS.normal.lowWatermark;
+
+let memoryTier: MemoryTier = "normal";
+
+export function getMemoryTier(): MemoryTier {
+  return memoryTier;
+}
+
+export function setMemoryTier(tier: MemoryTier): void {
+  memoryTier = tier;
+}
+
+/** The budget in force (or one class's), read by the sweep. */
+export function memoryBudget(tier: MemoryTier = memoryTier): MemoryBudget {
+  return MEMORY_BUDGETS[tier];
+}
+
+/** Picks a class from the device's total memory in bytes (0 or unknown: normal). */
+export function detectMemoryTier(deviceMemoryBytes: number): MemoryTier {
+  if (deviceMemoryBytes <= 0) return "normal";
+  if (deviceMemoryBytes < 2 * 1024 * 1024 * 1024) return "low";
+  if (deviceMemoryBytes >= 8 * 1024 * 1024 * 1024) return "high";
+  return "normal";
+}
+
+/** Decides the memory class once at startup from `navigator.deviceMemory` (GB, web)
+ * when the host reports it, and from nothing on the native targets, which keep the
+ * normal class. */
+export function initMemoryBudget(): MemoryTier {
+  const nav = (globalThis as unknown as { navigator?: { deviceMemory?: number } }).navigator;
+  const gb = nav && typeof nav.deviceMemory === "number" ? nav.deviceMemory : 0;
+  memoryTier = detectMemoryTier(gb * 1024 * 1024 * 1024);
+  return memoryTier;
+}
 /** Idle delay before running an LRU eviction sweep (frozen during active gestures). */
 export const IDLE_SWEEP_DELAY_MS = 400;
 /** Maximum concurrent heavy-tier prefetches to prevent decode/upload bursts. */
@@ -199,17 +249,59 @@ export function assetForTier(source: number, tier: number): ImageAsset | undefin
   return TIERS[clamp(tier, 0, 3)][source];
 }
 
-export interface Photo {
-  /** Index into `assets`. */
-  source: number;
+/**
+ * The model view of one bundled image: its four tiers and decoded size. Built on
+ * demand (not cached): the hot path keeps using the flat TIERS arrays above.
+ */
+export function sourceOf(sourceId: number): PhotoSource | undefined {
+  if (sourceId < 0 || sourceId >= SOURCE_COUNT) return undefined;
+  const size = sizes[sourceId];
+  const asset = assets[sourceId];
+  return {
+    id: sourceId,
+    tiers: [asset, thumbM[sourceId], thumbS[sourceId], thumbXS[sourceId]],
+    width: size && size.width > 0 ? size.width : asset.size.width,
+    height: size && size.height > 0 ? size.height : asset.size.height,
+  };
+}
+
+/** One record of the wall: a cell, not an image. Many records share a source. */
+export interface PhotoRecord {
+  /** Its index in the wall (a stable id). */
+  id: number;
+  /** Index into the bundled sources (see PhotoSource). */
+  sourceId: number;
   /** Height over width, clamped to .66 .. 1.3. */
   ratio: number;
   cropX: number;
   cropY: number;
+  /** The date group the HUD shows for it: 18 records a day. */
+  dateIndex: number;
+}
+
+/** One real image, with its four quality tiers. */
+export interface PhotoSource {
+  id: number;
+  /** [original, 256px, 144px, 72px] */
+  tiers: readonly ImageAsset[];
+  width: number;
+  height: number;
 }
 
 /** One record per grid cell (COUNT of them once loaded). */
-export const photos: Photo[] = [];
+export const photos: PhotoRecord[] = [];
+
+/** A named set of records shown as one wall. */
+export interface PhotoCollection {
+  id: string;
+  name: string;
+  photos: PhotoRecord[];
+}
+
+/** The bundled wall: COUNT records over the bundled photographs. */
+export function bundledCollection(): PhotoCollection {
+  return { id: "bundled", name: "Bundled photos", photos };
+}
 
 /** prefix[0] = 0, prefix[i + 1] = prefix[i] + photos[i].ratio. */
 export const prefix: number[] = [0];
@@ -223,6 +315,12 @@ export const readyMask = new Uint8Array(SOURCE_COUNT);
 const loadingMask = new Uint8Array(SOURCE_COUNT);
 /** Active view binding refCount per (source * 4 + tier). Entries with refCount > 0 cannot be evicted. */
 const refCounts = new Int32Array(SOURCE_COUNT * 4);
+/** Heavy-tier decode attempts per (source * 4 + tier), capped by MAX_LOAD_ATTEMPTS. */
+const loadAttempts = new Uint8Array(SOURCE_COUNT * 4);
+/** Heavy tiers whose last attempt failed; the fallback chain steps down past them. */
+const failedMask = new Uint8Array(SOURCE_COUNT);
+/** The most times one (source, tier) heavy decode is attempted before it is given up. */
+export const MAX_LOAD_ATTEMPTS = 2;
 
 interface LruEntry {
   src: number;
@@ -271,6 +369,7 @@ function touchHeavyLru(src: number, tier: number): void {
 function markHeavyReady(src: number, tier: number): void {
   const bit = tierBit(tier);
   readyMask[src] |= bit;
+  failedMask[src] &= ~bit;
   if (tier <= TIER_M) {
     const key = lruKey(src, tier);
     const existing = heavyLru.get(key);
@@ -301,7 +400,7 @@ export function resolveReadyTier(
 ): number {
   const photo = photos[photoIndex];
   if (!photo) return TIER_XS;
-  const src = photo.source;
+  const src = photo.sourceId;
   const mask = readyMask[src];
 
   if (mask & tierBit(desiredTier)) {
@@ -332,7 +431,7 @@ export function resolveReadyTier(
 export function retainTier(photoIndex: number, tier: number): void {
   const photo = photos[photoIndex];
   if (!photo) return;
-  const src = photo.source;
+  const src = photo.sourceId;
   refCounts[lruKey(src, tier)]++;
   touchHeavyLru(src, tier);
 }
@@ -341,18 +440,29 @@ export function retainTier(photoIndex: number, tier: number): void {
 export function releaseTier(photoIndex: number, tier: number): void {
   const photo = photos[photoIndex];
   if (!photo) return;
-  const key = lruKey(photo.source, tier);
+  const key = lruKey(photo.sourceId, tier);
   if (refCounts[key] > 0) refCounts[key]--;
 }
 
 export function getTierRefCount(photoIndex: number, tier: number): number {
   const photo = photos[photoIndex];
   if (!photo) return 0;
-  return refCounts[lruKey(photo.source, tier)];
+  return refCounts[lruKey(photo.sourceId, tier)];
 }
 
 export function getHeavyLruBytes(): number {
   return heavyLruBytes;
+}
+
+/** Heavy-tier decodes waiting in the queue or running (the debug overlay reads it). */
+export function getPendingLoadCount(): number {
+  return pendingQueue.length + activeLoads;
+}
+
+/** Whether the last attempt at a (source, tier) heavy decode failed. The ready-tier
+ * fallback chain already steps down past it; a UI could show a placeholder instead. */
+export function hasFailedTier(source: number, tier: number): boolean {
+  return (failedMask[source] & tierBit(tier)) !== 0;
 }
 
 /**
@@ -384,11 +494,22 @@ export function sweepHeavyLru(
 // Epoch-guarded, center-first async decode scheduler for heavy tiers (0 & 1)
 // ---------------------------------------------------------------------------
 
+/**
+ * The decode queue's priority bands: what is on screen decodes before what is
+ * about to be. The lower-urgency work lives in its own budgets instead of this
+ * queue: sharp-tier upgrades in Grid.tsx (the per-frame upgrade budget) and
+ * next-level prewarm in frame.ts (WARM_TILES_PER_FRAME).
+ */
+export const PRIORITY_VISIBLE = 0;
+export const PRIORITY_NEAR = 1;
+
 export interface TierLoadRequest {
   photoIndex: number;
   tier: number;
   /** Distance from viewport center (smaller = higher priority). */
   dist: number;
+  /** PRIORITY_VISIBLE for tiles on screen, PRIORITY_NEAR for the preload pages. */
+  priority: number;
 }
 
 interface QueuedTask {
@@ -396,6 +517,7 @@ interface QueuedTask {
   src: number;
   tier: number;
   dist: number;
+  priority: number;
 }
 
 type PrefetchFn = (asset: ImageAsset) => Promise<void>;
@@ -432,6 +554,9 @@ function pumpDecodeQueue(): void {
     if ((readyMask[task.src] & bit) || (loadingMask[task.src] & bit)) {
       continue;
     }
+    const attemptKey = lruKey(task.src, task.tier);
+    if (loadAttempts[attemptKey] >= MAX_LOAD_ATTEMPTS) continue;
+    loadAttempts[attemptKey]++;
     const asset = assetForTier(task.src, task.tier);
     if (!asset) continue;
 
@@ -445,6 +570,7 @@ function pumpDecodeQueue(): void {
       })
       .catch(() => {
         loadingMask[task.src] &= ~bit;
+        failedMask[task.src] |= bit;
       })
       .finally(() => {
         activeLoads--;
@@ -469,17 +595,18 @@ export function scheduleTierLoads(
     if (req.tier > TIER_M || req.tier < TIER_ORIG) continue;
     const photo = photos[req.photoIndex];
     if (!photo) continue;
-    const src = photo.source;
+    const src = photo.sourceId;
     const bit = tierBit(req.tier);
     if ((readyMask[src] & bit) || (loadingMask[src] & bit)) continue;
     const key = lruKey(src, req.tier);
+    if (loadAttempts[key] >= MAX_LOAD_ATTEMPTS) continue;
     const prev = bestByKey.get(key);
-    if (!prev || req.dist < prev.dist) {
-      bestByKey.set(key, { epoch, src, tier: req.tier, dist: req.dist });
+    if (!prev || req.priority < prev.priority || (req.priority === prev.priority && req.dist < prev.dist)) {
+      bestByKey.set(key, { epoch, src, tier: req.tier, dist: req.dist, priority: req.priority });
     }
   }
   const sorted = Array.from(bestByKey.values());
-  sorted.sort((a, b) => a.dist - b.dist);
+  sorted.sort((a, b) => a.priority - b.priority || a.dist - b.dist);
   pendingQueue = sorted;
   pumpDecodeQueue();
 }
@@ -493,6 +620,8 @@ export const photoCacheTestApi = {
     heavyLru.clear();
     heavyLruBytes = 0;
     refCounts.fill(0);
+    loadAttempts.fill(0);
+    failedMask.fill(0);
     pendingQueue = [];
     activeLoads = 0;
     droppedStaleTasks = 0;
@@ -504,7 +633,7 @@ export const photoCacheTestApi = {
   markReadyForTest(photoIndex: number, tier: number): void {
     const photo = photos[photoIndex];
     if (!photo) return;
-    markHeavyReady(photo.source, tier);
+    markHeavyReady(photo.sourceId, tier);
   },
   getPendingQueue(): readonly QueuedTask[] {
     return pendingQueue;
@@ -540,10 +669,12 @@ export function loadPhotos(): Promise<void> {
       const source = mod(group * 7 + (i % 9) * 3 + Math.floor(group / 5), assets.length);
       const s = sizes[source];
       photos.push({
-        source,
+        id: i,
+        sourceId: source,
         ratio: clamp(s.height / s.width, 0.66, 1.3),
         cropX: 0.3 + mod(i * 7, 11) / 25,
         cropY: 0.3 + mod(i * 3, 9) / 22,
+        dateIndex: Math.floor(i / DAY_SIZE),
       });
     }
 
@@ -557,12 +688,14 @@ export function loadPhotos(): Promise<void> {
       ...thumbXS.map((a, idx) =>
         Image.prefetch(a)
           .then(() => { readyMask[idx] |= MASK_XS; })
-          .catch(() => { readyMask[idx] |= MASK_XS; }),
+          // Ready either way (never retried), but a failure is remembered so the
+          // views can draw a placeholder instead of an empty image.
+          .catch(() => { failedMask[idx] |= MASK_XS; readyMask[idx] |= MASK_XS; }),
       ),
       ...thumbS.map((a, idx) =>
         Image.prefetch(a)
           .then(() => { readyMask[idx] |= MASK_S; })
-          .catch(() => { readyMask[idx] |= MASK_S; }),
+          .catch(() => { failedMask[idx] |= MASK_S; readyMask[idx] |= MASK_S; }),
       ),
     ]);
   })();
@@ -573,7 +706,7 @@ const MONTHS_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep"
 
 /** The date of record `index`, formatted by hand (no Intl). */
 export function formatDate(index: number, lang: "zh" | "en"): string {
-  const day = new Date(Date.UTC(2026, 9, 8) - Math.floor(index / 18) * 86400000);
+  const day = new Date(Date.UTC(2026, 9, 8) - Math.floor(index / DAY_SIZE) * 86400000);
   const y = day.getUTCFullYear();
   const m = day.getUTCMonth();
   const d = day.getUTCDate();
