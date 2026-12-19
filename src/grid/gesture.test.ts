@@ -16,7 +16,8 @@
 
 import { expect, test } from "nsh/test";
 import type { GestureResponderEvent } from "nsh";
-import { engine, velocityTracker, viewerSignal } from "./engine";
+import { engine, viewerSignal } from "./engine";
+import { setClock } from "./motion/clock";
 import { computeFrame } from "./frame";
 import { DAY_SIZE, LEVELS } from "./constants";
 import { geometry, layout, maxScroll, pitchFor } from "./layout";
@@ -318,24 +319,24 @@ test("a fast fling to the top restores the dropped photos once, then stops updat
   // release at the 800 dp/s threshold travels 400 dp and crosses the top.
   s.scroll = 500;
 
-  // One finger moves down: the list goes up. The moves are real, but the release
-  // speed is made deterministic: on a loaded machine setTimeout(9) can stretch to
-  // tens of ms, and the tracker would read a much slower finger than the drag was.
+  // One finger moves down: the list goes up. The moves are real, and so is the
+  // velocity tracker: a virtual clock advanced 16 ms per move keeps the release
+  // speed exact, instead of depending on the host's timer resolution.
   const x = W * 0.5;
   let y = H * 0.6;
+  setClock({ now: () => displayTime });
   engine.touchStart(touch({ id: 3, x, y }));
   for (let i = 0; i < 8; i++) {
-    await sleep(9);
+    displayTime += 16;
     y += 30;
     engine.touchMove(touch({ id: 3, x, y }));
   }
-  // A clean 1000 dp/s window ending 10 ms before the release: 10 dp every 10 ms.
-  velocityTracker.reset();
-  const at = performance.now();
-  for (let i = 0; i < 6; i++) velocityTracker.record(at - 60 + i * 10, y - 60 + i * 10);
   engine.touchEnd(touch({ id: 3, x, y }));
+  setClock(null);
   if (s.fling === null) throw new Error("the release did not fling");
   const release = s.fling.release;
+  // 30 dp per 16 ms, by least squares: exactly 1875 dp/s, on every machine.
+  expect(Math.abs(release + 1875)).toBeLessThan(1);
   expect(release).toBeLessThanOrEqual(-800);
 
   const frames = pumpUntil(() => s.fling === null, 600);

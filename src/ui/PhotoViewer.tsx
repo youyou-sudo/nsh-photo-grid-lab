@@ -4,7 +4,7 @@
 
 import { Image, Text, View, cleanup, token } from "nsh";
 import { Button } from "nsh/base";
-import { engine, langSignal, motionMs, viewerSignal } from "../grid/engine";
+import { engine, langSignal, viewerSignal } from "../grid/engine";
 import {
   TIER_ORIG,
   TIER_XS,
@@ -16,6 +16,7 @@ import {
   retainTier,
 } from "../grid/photos";
 import { placeholderFor, srcFor } from "../grid/Grid";
+import { chromeMs } from "../motion/transitions";
 import { strings } from "../i18n";
 
 /** The largest box the photo may use: the wall minus its chrome. */
@@ -89,7 +90,7 @@ function ViewerBody(props: { index: number }) {
         bottom: 0,
         backgroundColor: token("paper"),
         transitionProperty: "opacity",
-        transitionDuration: motionMs(160),
+        transitionDuration: chromeMs(160),
       }}
     >
       <View

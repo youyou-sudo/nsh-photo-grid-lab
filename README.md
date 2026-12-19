@@ -58,6 +58,7 @@ src/grid/motion/ 速度追踪与惯性滑行
 src/grid/control/ drops 恢复与缩放控制
 src/ui/          外壳与浮层：Surface / Header / ZoomDock / DateHud / DatePicker / PhotoViewer / GestureHint / …
 src/debug/       开发期性能采样与浮层
+src/motion/      动效策略：减少动态效果、过渡时长
 src/i18n.ts      中英字符串
 assets/photos/   28 张素材，确定性拼成 864 条记录
 icon.png         应用图标，`python tools/make-icon.py` 生成

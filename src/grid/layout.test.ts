@@ -4,7 +4,8 @@ import { expect, open, test } from "nsh/test";
 import { computeFrame, type Frame, type Tile } from "./frame";
 import { createState, type GridState } from "./state";
 import { layout, maxScroll, geometry, pitchFor, dropFor, dropsFor, planeScale, Z_EPS } from "./layout";
-import { clampPanX, hasHiddenLeading, shouldRestoreAtTop } from "./engine";
+import { clampPanX, hasHiddenLeading } from "./engine";
+import { trackTop } from "./control/restore";
 import { LEVELS, gapFor } from "./constants";
 import { loadPhotos, photos, prefix, formatDate, assets, thumbAssets } from "./photos";
 
@@ -713,32 +714,40 @@ test("a reflow keeps the records that are already on screen", async () => {
   expect(moved).toBeGreaterThan(0);
 });
 
-test("scrolling upward to the top deterministically restores only the current level's hidden photos", async () => {
+test("the top restore follows the user's intent with a hysteresis latch", async () => {
   await loadPhotos();
   const dropped = [0, 2, 0, 4, 0];
 
-  // Nothing hidden anywhere: never restores.
+  // Only the current level's hidden photos count.
   expect(hasHiddenLeading([0, 0, 0, 0, 0], 1)).toBe(false);
-  expect(shouldRestoreAtTop([0, 0, 0, 0, 0], 1, 0, -800)).toBe(false);
-
-  // Current level has 0 hidden even if other levels had drops: never restores.
-  expect(hasHiddenLeading(dropped, 2)).toBe(false);
-  expect(shouldRestoreAtTop(dropped, 2, 0, -800)).toBe(false);
-  expect(shouldRestoreAtTop(dropped, 0, 0, -800)).toBe(false);
-
-  // Not at the top: never restores mid-list.
   expect(hasHiddenLeading(dropped, 3)).toBe(true);
-  expect(shouldRestoreAtTop(dropped, 3, 0.5, -800)).toBe(false);
+  expect(hasHiddenLeading(dropped, 2)).toBe(false);
+  expect(hasHiddenLeading(dropped, 0)).toBe(false);
 
-  // Scrolling downward or stationary at top: never restores.
-  expect(shouldRestoreAtTop(dropped, 3, 0, 0)).toBe(false);
-  expect(shouldRestoreAtTop(dropped, 3, 0, 12)).toBe(false);
-  expect(shouldRestoreAtTop(dropped, 3, 0, 800)).toBe(false);
+  // The latch enters the top zone at 2 dp and leaves it only past 8 dp.
+  expect(trackTop(false, false, 5, 0).atTop).toBe(false);
+  expect(trackTop(false, false, 2, 0).atTop).toBe(true);
+  expect(trackTop(true, false, 5, 0).atTop).toBe(true);
+  expect(trackTop(true, false, 9, 0).atTop).toBe(false);
 
-  // Scrolling upward at/past the top restores regardless of speed (slow drag or fast fling).
-  expect(shouldRestoreAtTop(dropped, 3, 0, -1)).toBe(true);
-  expect(shouldRestoreAtTop(dropped, 3, -5, -10)).toBe(true);
-  expect(shouldRestoreAtTop(dropped, 3, 0, -800)).toBe(true);
+  // Intent follows the user's direction, never the physics: a downward move
+  // clears it, an upward move sets it, and no move leaves it as it was.
+  expect(trackTop(false, false, 100, -1).intent).toBe(true);
+  expect(trackTop(false, true, 100, 1).intent).toBe(false);
+  expect(trackTop(false, true, 100, 0).intent).toBe(true);
+
+  // A spring can reverse the velocity, but the intent passed in is the release's:
+  // heading for the top stays heading for the top while the list bounces.
+  const atRelease = trackTop(false, false, 40, -900);
+  expect(atRelease.intent).toBe(true);
+  // A physical bounce is a down move; the engine deliberately does not feed it in.
+  expect(trackTop(atRelease.atTop, atRelease.intent, 3, 250).intent).toBe(false);
+  // In the hysteresis band (2..8 dp) the latch keeps its value...
+  expect(trackTop(false, true, 3, 0).atTop).toBe(false);
+  // ...so the same intent at 1 dp is what counts as arrived.
+  const held = trackTop(atRelease.atTop, atRelease.intent, 1, 0);
+  expect(held.intent).toBe(true);
+  expect(held.atTop).toBe(true);
 });
 
 test("clampPanX tapers smoothly to 0 near both integer ends (e.g. 9 -> 5 cols) with no horizontal snap", async () => {

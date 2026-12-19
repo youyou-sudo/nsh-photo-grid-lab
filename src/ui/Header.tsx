@@ -3,6 +3,7 @@
 import { Text, View, token } from "nsh";
 import { Button } from "nsh/base";
 import { engine, hudSignal, langSignal, playingSignal } from "../grid/engine";
+import { currentMotionPolicy } from "../motion/policy";
 import { strings } from "../i18n";
 
 /** The play triangle (or the stop square) beside the demo label. */
@@ -31,9 +32,12 @@ function PlayIcon() {
 }
 
 function DemoButton() {
+  // The demo is automatic playback, so reduced motion turns it off.
+  const allowed = currentMotionPolicy().autoDemo;
   return (
     <Button
       onPress={() => engine.demo()}
+      disabled={!allowed}
       focusable
       accessibilityLabel={strings(langSignal()).demo}
       style={{
@@ -52,6 +56,7 @@ function DemoButton() {
         boxShadow: "0 3px 12px " + token("shadow-pill"),
         transitionProperty: "transform",
         transitionDuration: 180,
+        opacity: allowed ? 1 : 0.35,
       }}
       activeStyle={{ transform: [{ scaleX: 0.96 }, { scaleY: 0.96 }] }}
     >

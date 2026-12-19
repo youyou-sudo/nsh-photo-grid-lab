@@ -1,6 +1,6 @@
 // The one mutable engine: state machine, rAF loop, gestures, controls and the demo.
 
-import { batch, createAnimatedValue, reduceMotion, signal } from "nsh";
+import { batch, createAnimatedValue, signal } from "nsh";
 import type { GestureResponderEvent, KeyEvent, PinchEvent, ViewRef, WheelEvent } from "nsh";
 import { COUNT, DAY_SIZE, LEVELS, clamp, mix } from "./constants";
 import { computeFrame, hitTest, tilesHeldBack, type Frame } from "./frame";
@@ -29,11 +29,13 @@ import {
 import { createState, type GridState, type Point, type Rect } from "./state";
 import { strings, type Lang } from "../i18n";
 import { metricsEnabled, recordFrame, toggleMetrics } from "../debug/performance";
+import { currentMotionPolicy, refreshMotionPolicy } from "../motion/policy";
 import { scaleFromDistance, stepScale, zoomForScale } from "./input/pinch";
 import { scrollPoints, zoomDelta } from "./input/wheel";
 import { MIN_FLING_VELOCITY, STOP_VELOCITY, coastDistance, decayedVelocity, flingVelocity } from "./motion/fling";
+import { monotonicNow } from "./motion/clock";
 import { velocityTracker } from "./motion/velocity";
-import { dropsForZoom, hasHiddenLeading, normalizedDrops, shouldRestoreAtTop } from "./control/restore";
+import { dropsForZoom, hasHiddenLeading, normalizedDrops, trackTop } from "./control/restore";
 import { DEMO_REST_MS, DEMO_TARGETS, DEMO_ZOOM_MS } from "./control/zoom";
 
 // The engine keeps the state; the modules under input/, motion/ and control/ hold
@@ -42,7 +44,7 @@ import { DEMO_REST_MS, DEMO_TARGETS, DEMO_ZOOM_MS } from "./control/zoom";
 export { DECELERATION_RATE, MAX_FLING_VELOCITY, MIN_FLING_VELOCITY, STOP_VELOCITY, coastDistance } from "./motion/fling";
 export { STALE_RELEASE_MS, VELOCITY_WINDOW_MS, MIN_SAMPLE_GAP_MS, velocityTracker } from "./motion/velocity";
 export { clampPanX } from "./control/zoom";
-export { hasHiddenLeading, shouldRestoreAtTop } from "./control/restore";
+export { hasHiddenLeading } from "./control/restore";
 
 const EMPTY_FRAME: Frame = {
   planes: [],
@@ -480,9 +482,8 @@ function tick(now: number): void {
         state.fling = null;
       }
     }
-    if (shouldRestoreAtTop(state.drops, Math.round(state.z), state.scroll, fling.release)) {
-      restoreLeadingPhotos();
-    }
+    noteScroll(state.scroll, fling.release);
+    maybeRestoreAtTop();
   }
 
   // Advance time-smoothed crossfade alpha at a capped rate so fast pinches or finger
@@ -598,6 +599,23 @@ function normalizeSettledDrops(level: number): void {
   state.drops = normalizedDrops(state.drops, level);
 }
 
+/** Updates the top latch and the user's scroll intent for one scroll move. */
+function noteScroll(scroll: number, delta: number): void {
+  const next = trackTop(state.atTop, state.topIntent, scroll, delta);
+  state.atTop = next.atTop;
+  state.topIntent = next.intent;
+}
+
+/** Restores the hidden leading photos once the user, heading for the top, is at it.
+ * The intent comes from the gesture, the position from the latch: a spring that
+ * reverses the physical velocity cannot flip the user's direction. */
+function maybeRestoreAtTop(): boolean {
+  if (!state.topIntent || !state.atTop) return false;
+  const restored = restoreLeadingPhotos();
+  if (restored) state.topIntent = false;
+  return restored;
+}
+
 /**
  * Restores the leading photos that were hidden to keep the previous pinch centered
  * and clears `drops` so subsequent upward scrolls never update the list again until
@@ -652,14 +670,11 @@ export function jumpToDate(day: number): void {
   // An explicit jump wins over the leading records a pinch hid.
   if (hasHiddenLeading(state.drops, level)) state.drops = [0, 0, 0, 0, 0];
   state.scroll = clamp(layout(target, level, state.W, state.drops).y, 0, maxScrollNow());
-  state.selection = { index: target, time: performance.now() };
+  state.selection = { index: target, time: monotonicNow() };
+  // An explicit jump is not a scroll toward anything.
+  state.topIntent = false;
   announceSignal.set(t().jumpTo(formatDate(target, langSignal())));
   requestFrame();
-}
-
-/** A duration for a chrome transition: 0 when the system asks for reduced motion. */
-export function motionMs(ms: number): number {
-  return reduceMotion() ? 0 : ms;
 }
 
 function beginZoom(point: Point, kind: string): void {
@@ -704,8 +719,8 @@ function animateTo(target: number, duration = 440): Promise<void> {
     state.animation = {
       from: state.z,
       to,
-      start: performance.now(),
-      duration: reduceMotion() ? 1 : duration,
+      start: monotonicNow(),
+      duration: currentMotionPolicy().settle ? duration : 1,
       resolve,
     };
     state.zoomSession = null;
@@ -780,7 +795,7 @@ function touchStart(e: GestureResponderEvent): void {
     state.drag = null;
   } else if (state.pointers.size === 1) {
     const point = localOf(e);
-    const now = performance.now();
+    const now = monotonicNow();
     // A new finger, a new window: the samples of the last drag say nothing about it.
     velocityTracker.reset();
     velocityTracker.record(now, point.y);
@@ -798,7 +813,7 @@ function touchStart(e: GestureResponderEvent): void {
 function touchMove(e: GestureResponderEvent): void {
   if (!state.ready) return;
   pushPointers(e);
-  const now = performance.now();
+  const now = monotonicNow();
   lastInputAt = now;
   if (state.pinch && state.pointers.size >= 2) {
     const c = centerPoints();
@@ -828,10 +843,8 @@ function touchMove(e: GestureResponderEvent): void {
   }
   const next = state.scroll + dy;
   state.scroll = next < 0 || next > dragMaxScroll ? state.scroll + dy * 0.38 : next;
-  if (shouldRestoreAtTop(state.drops, Math.round(state.z), next, dy)) {
-    restoreLeadingPhotos();
-    dragMaxScroll = maxScrollNow();
-  }
+  noteScroll(next, dy);
+  if (maybeRestoreAtTop()) dragMaxScroll = maxScrollNow();
   // The tracker keeps the window; the release reads the speed off all of it.
   velocityTracker.record(now, point.y);
   drag.y = point.y;
@@ -840,7 +853,7 @@ function touchMove(e: GestureResponderEvent): void {
 }
 
 function onTap(point: Point): void {
-  const now = performance.now();
+  const now = monotonicNow();
   const last = state.lastTap;
   if (last && now - last.time < 300 && Math.hypot(point.x - last.x, point.y - last.y) < 12) {
     state.lastTap = null;
@@ -882,7 +895,7 @@ function touchEnd(e: GestureResponderEvent): void {
   const drag = state.drag;
   if (!drag) return;
   if (drag.moved) {
-    const raw = reduceMotion() ? 0 : velocityTracker.release(performance.now());
+    const raw = currentMotionPolicy().fling ? velocityTracker.release(monotonicNow()) : 0;
     // Below the threshold the finger was not thrown, so the velocity is dropped. The
     // fling itself still has to exist: the overscroll spring rides on it to bring a
     // list that was dragged past an edge back to it.
@@ -936,9 +949,8 @@ function onWheel(e: WheelEvent): void {
   const delta = scrollPoints(e.delta.y, e.deltaMode);
   const rawNext = state.scroll + delta;
   state.scroll = clamp(rawNext, 0, maxScrollNow());
-  if (shouldRestoreAtTop(state.drops, Math.round(state.z), rawNext, delta)) {
-    restoreLeadingPhotos();
-  }
+  noteScroll(rawNext, delta);
+  maybeRestoreAtTop();
   requestFrame();
 }
 
@@ -983,19 +995,18 @@ function onKeyDown(e: KeyEvent): void {
     stopAnimation(true);
     if (key === "Home") {
       state.scroll = 0;
-      if (shouldRestoreAtTop(state.drops, Math.round(state.z), 0, -1)) {
-        restoreLeadingPhotos();
-      }
+      noteScroll(0, -1);
+      maybeRestoreAtTop();
     } else if (key === "End") {
       state.scroll = maxScrollNow();
+      noteScroll(state.scroll, 1);
     } else {
       const delta = key === "ArrowDown" ? 88 : key === "ArrowUp" ? -88
         : key === "PageDown" ? state.H * 0.85 : -state.H * 0.85;
       const rawNext = state.scroll + delta;
       state.scroll = clamp(rawNext, 0, maxScrollNow());
-      if (shouldRestoreAtTop(state.drops, Math.round(state.z), rawNext, delta)) {
-        restoreLeadingPhotos();
-      }
+      noteScroll(rawNext, delta);
+      maybeRestoreAtTop();
     }
     requestFrame();
     return;
@@ -1020,6 +1031,8 @@ let demoRun = 0;
 
 async function runDemo(): Promise<void> {
   if (!state.ready) return;
+  // Reduced motion turns the automatic playback off; the button is disabled then.
+  if (!currentMotionPolicy().autoDemo) return;
   if (state.demoPlaying) {
     stopDemo();
     stopAnimation();
@@ -1051,14 +1064,14 @@ async function runDemo(): Promise<void> {
     }
     await animateTo(target, DEMO_ZOOM_MS);
     if (!state.demoPlaying || token !== state.demoToken) break;
-    await sleep(reduceMotion() ? 350 : DEMO_REST_MS);
+    await sleep(DEMO_REST_MS);
   }
   if (token === state.demoToken) stopDemo();
 }
 
 function onRangeChange(value: number): void {
   if (!state.ready) return;
-  const now = performance.now();
+  const now = monotonicNow();
   lastInputAt = now;
   const targetZ = clamp(4 - value, 0, 4);
   if (!state.zoomSession || state.zoomSession.kind !== "range") {
@@ -1125,6 +1138,7 @@ let started = false;
 function start(): void {
   if (started) return;
   started = true;
+  refreshMotionPolicy();
   initMemoryBudget();
   setOnTierReadyListener(() => requestFrame());
   loadPhotos().then(() => {

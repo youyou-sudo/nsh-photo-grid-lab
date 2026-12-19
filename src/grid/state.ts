@@ -88,6 +88,10 @@ export interface GridState {
   fadeAlpha: number | null;
   /** The lower level `a` that `fadeAlpha` currently tracks (-1 when inactive). */
   fadeLevel: number;
+  /** Whether the list is inside the top zone (entered at TOP_ENTER, left past TOP_LEAVE). */
+  atTop: boolean;
+  /** The user's scroll intent: true while they are heading for the top. */
+  topIntent: boolean;
 }
 
 export function createState(): GridState {
@@ -121,5 +125,7 @@ export function createState(): GridState {
     lastTap: null,
     fadeAlpha: null,
     fadeLevel: -1,
+    atTop: false,
+    topIntent: false,
   };
 }

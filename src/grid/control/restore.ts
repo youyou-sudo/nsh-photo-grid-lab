@@ -39,22 +39,29 @@ export function hasHiddenLeading(drops: readonly number[], level: number): boole
   return level >= 0 && level < drops.length && drops[level] > 0;
 }
 
-/**
- * Whether scrolling upward into/at the top (`scroll <= 0`, `scrollDelta < 0`)
- * should restore the leading photos hidden to keep the previous pinch centered.
+/** How close counts as the top when entering it, in dp. */
+export const TOP_ENTER = 2;
+/** How far the list must leave before the top latch clears: a hysteresis band so a
+ *  fling resting on the edge does not chatter in and out of it. */
+export const TOP_LEAVE = 8;
+
+/** The top latch and the user's scroll intent after one scroll move.
  *
- * Triggers deterministically regardless of scroll speed (fast fling, slow drag,
- * wheel, or keyboard) whenever the current level actually has hidden leading photos.
- * Once restored, `drops` is zeroed so subsequent upward scrolls never update the list
- * again until a later zoom hides photos.
- */
-export function shouldRestoreAtTop(
-  drops: readonly number[],
-  level: number,
+ * `intent` follows the direction the user asked for (a drag, a wheel, a release):
+ * negative `delta` means toward the top, positive away from it. `atTop` follows the
+ * actual position, with hysteresis. Keeping them apart is the point: the overscroll
+ * spring can reverse the physical velocity while the user's intent is unchanged. */
+export function trackTop(
+  atTop: boolean,
+  intent: boolean,
   scroll: number,
-  scrollDelta: number,
-): boolean {
-  if (scroll > 0) return false;
-  if (scrollDelta >= 0) return false;
-  return hasHiddenLeading(drops, level);
+  delta: number,
+): { atTop: boolean; intent: boolean } {
+  let nextIntent = intent;
+  if (delta < 0) nextIntent = true;
+  else if (delta > 0) nextIntent = false;
+  let nextAtTop = atTop;
+  if (scroll > TOP_LEAVE) nextAtTop = false;
+  else if (scroll <= TOP_ENTER) nextAtTop = true;
+  return { atTop: nextAtTop, intent: nextIntent };
 }

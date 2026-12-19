@@ -4,7 +4,8 @@
 
 import { Text, View, token } from "nsh";
 import { Button } from "nsh/base";
-import { hudSignal, langSignal, motionMs } from "../grid/engine";
+import { hudSignal, langSignal } from "../grid/engine";
+import { chromeMs } from "../motion/transitions";
 import { strings } from "../i18n";
 import { DatePicker, datePanelSignal } from "./DatePicker";
 
@@ -42,7 +43,7 @@ export function DateHud() {
           transform: [{ perspective: 1000 }, { translateY: hudSignal().morphing ? -5 : 0 }],
           backfaceVisibility: "hidden",
           transitionProperty: "opacity, transform",
-          transitionDuration: motionMs(200),
+          transitionDuration: chromeMs(200),
         }}
       >
         <Text
