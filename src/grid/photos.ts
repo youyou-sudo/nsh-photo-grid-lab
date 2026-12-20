@@ -526,6 +526,8 @@ interface QueuedTask {
   tier: number;
   dist: number;
   priority: number;
+  /** Explicit high-priority ask (e.g. detail viewer) that survives grid reschedules/epoch bumps. */
+  pinned?: boolean;
 }
 
 type PrefetchFn = (asset: ImageAsset) => Promise<void>;
@@ -554,7 +556,7 @@ export function getLoadEpoch(): number {
 function pumpDecodeQueue(): void {
   while (activeLoads < MAX_CONCURRENT_LOADS && pendingQueue.length > 0) {
     const task = pendingQueue.shift()!;
-    if (task.epoch !== currentEpoch) {
+    if (!task.pinned && task.epoch !== currentEpoch) {
       droppedStaleTasks++;
       continue;
     }
@@ -616,9 +618,16 @@ export function scheduleTierLoads(
       bestByKey.set(key, { epoch, src, tier: req.tier, dist: req.dist, priority: req.priority });
     }
   }
+  const pinned = pendingQueue.filter((t) => {
+    if (!t.pinned) return false;
+    const bit = tierBit(t.tier);
+    if ((readyMask[t.src] & bit) || (loadingMask[t.src] & bit)) return false;
+    bestByKey.delete(lruKey(t.src, t.tier));
+    return true;
+  });
   const sorted = Array.from(bestByKey.values());
   sorted.sort((a, b) => a.priority - b.priority || a.dist - b.dist);
-  pendingQueue = sorted;
+  pendingQueue = pinned.length > 0 ? [...pinned, ...sorted] : sorted;
   pumpDecodeQueue();
 }
 
@@ -665,7 +674,7 @@ export function requestTierNow(photoIndex: number, tier: number): void {
   const key = lruKey(photo.sourceId, tier);
   // An explicit ask may spend one more attempt on a tier that failed before.
   if (loadAttempts[key] >= MAX_LOAD_ATTEMPTS) loadAttempts[key] = 0;
-  const task: QueuedTask = { epoch: currentEpoch, src: photo.sourceId, tier, dist: -1, priority: -1 };
+  const task: QueuedTask = { epoch: currentEpoch, src: photo.sourceId, tier, dist: -1, priority: -1, pinned: true };
   pendingQueue = pendingQueue.filter((queued) => queued.src !== task.src || queued.tier !== task.tier);
   pendingQueue.unshift(task);
   pumpDecodeQueue();

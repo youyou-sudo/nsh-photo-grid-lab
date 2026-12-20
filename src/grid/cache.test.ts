@@ -38,6 +38,7 @@ import {
   photos,
   readyMask,
   releaseTier,
+  requestTierNow,
   resolveReadyTier,
   retainTier,
   scheduleTierLoads,
@@ -412,4 +413,60 @@ test("records are cells over shared sources, with their date group", async () =>
   const collection = bundledCollection();
   expect(collection.id).toBe("bundled");
   expect(collection.photos).toBe(photos);
+});
+
+test("requestTierNow survives grid scheduleTierLoads and epoch bumps while concurrency is full", async () => {
+  await loadPhotos();
+  photoCacheTestApi.resetHeavyCache();
+
+  const resolvers: Array<() => void> = [];
+  photoCacheTestApi.setPrefetchImpl(() => new Promise<void>((resolve) => { resolvers.push(resolve); }));
+
+  try {
+    const distinctIndices: number[] = [];
+    const seenSrc = new Set<number>();
+    for (let i = 0; i < photos.length && distinctIndices.length < 4; i++) {
+      if (!seenSrc.has(photos[i].sourceId)) {
+        seenSrc.add(photos[i].sourceId);
+        distinctIndices.push(i);
+      }
+    }
+
+    // Saturate MAX_CONCURRENT_LOADS (2) with background grid decodes.
+    const epoch1 = advanceLoadEpoch();
+    scheduleTierLoads(epoch1, [
+      { photoIndex: distinctIndices[0], tier: TIER_M, dist: 0, priority: PRIORITY_VISIBLE },
+      { photoIndex: distinctIndices[1], tier: TIER_M, dist: 1, priority: PRIORITY_VISIBLE },
+    ]);
+    expect(resolvers.length).toBe(MAX_CONCURRENT_LOADS);
+
+    // Viewer explicitly asks for TIER_ORIG of photo #2 while slots are full.
+    const viewerIdx = distinctIndices[2];
+    const viewerSrc = photos[viewerIdx].sourceId;
+    requestTierNow(viewerIdx, TIER_ORIG);
+
+    // Grid reschedules with a new epoch and different requests.
+    const epoch2 = advanceLoadEpoch();
+    scheduleTierLoads(epoch2, [
+      { photoIndex: distinctIndices[3], tier: TIER_M, dist: 0, priority: PRIORITY_VISIBLE },
+    ]);
+
+    // Pinned viewer request must still be at the head of the queue.
+    const queued = photoCacheTestApi.getPendingQueue();
+    expect(queued.length).toBeGreaterThan(0);
+    expect(queued[0].src).toBe(viewerSrc);
+    expect(queued[0].tier).toBe(TIER_ORIG);
+
+    // Even after another epoch bump, completing an active load must start the viewer decode.
+    advanceLoadEpoch();
+    resolvers.shift()!();
+    await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+    resolvers.pop()!();
+    await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+    expect((readyMask[viewerSrc] & MASK_ORIG) !== 0).toBe(true);
+  } finally {
+    while (resolvers.length) resolvers.shift()!();
+    photoCacheTestApi.setPrefetchImpl(null);
+    photoCacheTestApi.resetHeavyCache();
+  }
 });

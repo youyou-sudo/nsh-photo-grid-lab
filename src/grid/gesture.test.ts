@@ -482,3 +482,70 @@ test("the photo viewer opens and closes without touching the wall's position", a
   expect(s.anchor).toBe(anchor);
   expect(s.panX).toBe(0);
 });
+
+test("tapping while overscrolled re-arms the bounce-back fling instead of stranding scroll", async () => {
+  const s = await fresh();
+  s.scroll = 0;
+  engine.touchStart(touch({ id: 51, x: 200, y: 200 }));
+  engine.touchMove(touch({ id: 51, x: 200, y: 280 }));
+  expect(s.scroll).toBeLessThan(0);
+  engine.touchEnd(touch({ id: 51, x: 200, y: 280 }));
+  expect(s.fling).not.toBe(null);
+
+  // Tap without moving while still overscrolled.
+  engine.touchStart(touch({ id: 52, x: 200, y: 200 }));
+  expect(s.fling).toBe(null);
+  engine.touchEnd(touch({ id: 52, x: 200, y: 200 }));
+  expect(s.fling).not.toBe(null);
+
+  pumpUntil(() => s.fling === null, 300);
+  expect(s.scroll).toBe(0);
+});
+
+test("touchCancel during pinch or mid-animation settles zoomSession and fractional z", async () => {
+  const s = await fresh();
+  engine.touchStart(touch({ id: 61, x: 100, y: 300 }));
+  engine.touchStart(touch({ id: 62, x: 340, y: 300 }, { id: 61, x: 100, y: 300 }));
+  engine.touchMove(touch({ id: 61, x: 140, y: 300 }, { id: 62, x: 300, y: 300 }));
+  expect(s.zoomSession?.kind).toBe("gesture");
+
+  engine.touchCancel(touch({ id: 61, x: 140, y: 300 }, { id: 62, x: 300, y: 300 }));
+  expect(s.pinch).toBe(null);
+  expect(s.zoomSession).toBe(null);
+  pumpUntil(() => s.animation === null, 300);
+  expect(Math.abs(s.z - Math.round(s.z))).toBeLessThan(1e-6);
+
+  // Fractional z interrupted by touchStart then touchCancel must also normalize.
+  s.z = 1.4;
+  engine.touchStart(touch({ id: 63, x: 200, y: 300 }));
+  engine.touchCancel(touch({ id: 63, x: 200, y: 300 }));
+  expect(Math.abs(s.z - Math.round(s.z))).toBeLessThan(1e-6);
+});
+
+test("Home key clears integer-z wheel zoomSession/timer and restores hidden leading photos", async () => {
+  const s = await fresh();
+  s.z = 1;
+  s.drops = [0, 2, 0, 0, 0];
+  engine.onWheel({
+    delta: { x: 0, y: 0 },
+    deltaMode: "points",
+    position: { x: 220, y: 300 },
+    modifiers: { control: true, platform: false, shift: false, alt: false },
+  } as unknown as Parameters<typeof engine.onWheel>[0]);
+  expect(s.zoomSession?.kind).toBe("wheel");
+  expect(s.wheelTimer).not.toBe(0);
+
+  engine.onKeyDown({ key: "Home" } as unknown as Parameters<typeof engine.onKeyDown>[0]);
+  expect(s.zoomSession).toBe(null);
+  expect(s.wheelTimer).toBe(0);
+  expect(s.drops).toEqual([0, 0, 0, 0, 0]);
+});
+
+test("jumpToDate stops a running demo so it cannot hijack the jumped position", async () => {
+  const s = await fresh();
+  s.demoPlaying = true;
+  const beforeToken = s.demoToken;
+  engine.jumpToDate(5);
+  expect(s.demoPlaying).toBe(false);
+  expect(s.demoToken).toBe(beforeToken + 1);
+});

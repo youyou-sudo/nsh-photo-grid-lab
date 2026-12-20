@@ -257,7 +257,7 @@ function cancelIdleSweep(): void {
   }
 }
 
-function scheduleIdleSweep(delayMs: number = IDLE_SWEEP_DELAY_MS): void {
+function scheduleIdleSweep(delayMs: number = IDLE_SWEEP_DELAY_MS, continuing = false): void {
   cancelIdleSweep();
   idleSweepTimer = setTimeout(() => {
     idleSweepTimer = 0;
@@ -269,10 +269,11 @@ function scheduleIdleSweep(delayMs: number = IDLE_SWEEP_DELAY_MS): void {
       && state.zoomSession === null
     ) {
       const budget = memoryBudget();
-      const evicted = sweepHeavyLru(budget.highWatermark, budget.lowWatermark, MAX_EVICTIONS_PER_SWEEP);
+      const triggerWatermark = continuing ? budget.lowWatermark : budget.highWatermark;
+      const evicted = sweepHeavyLru(triggerWatermark, budget.lowWatermark, MAX_EVICTIONS_PER_SWEEP);
       // If still above low watermark, spread remaining evictions across idle slices so UI never stalls.
       if (evicted >= MAX_EVICTIONS_PER_SWEEP && getHeavyLruBytes() > budget.lowWatermark) {
-        scheduleIdleSweep(50);
+        scheduleIdleSweep(50, true);
       }
     }
   }, delayMs);
@@ -554,18 +555,27 @@ function stopAnimation(normalize = false): void {
     a.resolve?.();
   }
   state.fling = null;
-  if (normalize && Math.abs(state.z - Math.round(state.z)) > 0.00001) {
-    const p = state.anchor ? geometry(state.anchor.index, state.z, state.W, state.drops) : null;
-    const focalY = p && state.anchor ? p.y - state.scroll + state.anchor.v * p.h : 0;
-    state.z = Math.round(state.z);
-    if (state.anchor) {
-      const q = geometry(state.anchor.index, state.z, state.W, state.drops);
-      state.scroll = clamp(q.y + state.anchor.v * q.h - focalY, 0, maxScrollNow());
+  if (normalize) {
+    clearTimeout(state.wheelTimer);
+    state.wheelTimer = 0;
+    if (Math.abs(state.z - Math.round(state.z)) > 0.00001) {
+      const p = state.anchor ? geometry(state.anchor.index, state.z, state.W, state.drops) : null;
+      const focalY = p && state.anchor ? p.y - state.scroll + state.anchor.v * p.h : 0;
+      state.z = Math.round(state.z);
+      if (state.anchor) {
+        const q = geometry(state.anchor.index, state.z, state.W, state.drops);
+        state.scroll = clamp(q.y + state.anchor.v * q.h - focalY, 0, maxScrollNow());
+      }
+      state.panX = 0;
+      state.zoomSession = null;
+      normalizeSettledDrops(state.z);
+      requestFrame();
+    } else if (state.zoomSession !== null) {
+      state.panX = 0;
+      state.zoomSession = null;
+      normalizeSettledDrops(Math.round(state.z));
+      requestFrame();
     }
-    state.panX = 0;
-    state.zoomSession = null;
-    normalizeSettledDrops(state.z);
-    requestFrame();
   }
 }
 
@@ -671,6 +681,7 @@ export function jumpToDate(day: number): void {
   const level = Math.round(state.z);
   const target = clamp(day * DAY_SIZE, 0, COUNT - 1);
   clearPendingViewer();
+  stopDemo();
   // An explicit jump ends any pending wheel zoom instead of racing its timer.
   clearTimeout(state.wheelTimer);
   state.wheelTimer = 0;
@@ -690,6 +701,7 @@ export function jumpToDate(day: number): void {
 function beginZoom(point: Point, kind: string): void {
   stopAnimation();
   clearTimeout(state.wheelTimer);
+  state.wheelTimer = 0;
   clearPendingViewer();
   // 捏合开始时按锚点和手指位置算出每层级开头要去掉的张数（减法），使锚点图片在每一档都能停在手指中心；
   // 向上滑到顶部时会直接恢复这些被隐藏的图片，恢复后在下一次捏合隐藏前不再更新列表。
@@ -740,6 +752,8 @@ function animateTo(target: number, duration = 440): Promise<void> {
 
 function settle(): void {
   if (!state.zoomSession) return;
+  clearTimeout(state.wheelTimer);
+  state.wheelTimer = 0;
   void animateTo(Math.round(state.z), 380);
 }
 
@@ -919,6 +933,13 @@ function touchEnd(e: GestureResponderEvent): void {
   } else {
     stopAnimation(true);
     onTap(point);
+    if (state.animation === null) {
+      const bounds = maxScrollNow();
+      if (state.scroll < 0 || state.scroll > bounds) {
+        state.fling = { v: 0, release: 0 };
+        requestFrame();
+      }
+    }
   }
   state.drag = null;
   velocityTracker.reset();
@@ -926,12 +947,18 @@ function touchEnd(e: GestureResponderEvent): void {
 
 function touchCancel(e: GestureResponderEvent): void {
   for (const touch of e.changedTouches) state.pointers.delete(touch.identifier);
+  const wasPinching = state.pinch !== null || state.zoomSession?.kind === "gesture";
   hasPendingPinch = false;
   state.pinch = null;
   state.drag = null;
   velocityTracker.reset();
+  if (wasPinching && state.zoomSession) {
+    settle();
+  } else if (state.animation === null && Math.abs(state.z - Math.round(state.z)) > 0.00001) {
+    stopAnimation(true);
+  }
   const bounds = maxScrollNow();
-  if (state.scroll < 0 || state.scroll > bounds) {
+  if (state.animation === null && (state.scroll < 0 || state.scroll > bounds)) {
     state.fling = { v: 0, release: 0 };
     requestFrame();
   }
