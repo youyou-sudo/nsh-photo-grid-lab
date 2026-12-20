@@ -9,7 +9,9 @@ import { Loading } from "./Loading";
 import { Shade } from "./Shade";
 import { ZoomDock } from "./ZoomDock";
 import { Grid } from "../grid/Grid";
-import { announceSignal, engine, langSignal } from "../grid/engine";
+import { announceSignal, emptySignal, engine, langSignal } from "../grid/engine";
+import { PerformanceOverlay } from "../debug/PerformanceOverlay";
+import { PhotoViewer } from "./PhotoViewer";
 import { strings } from "../i18n";
 
 /** The prototype's media query: each bottom offset lifted by the safe area. */
@@ -83,7 +85,27 @@ export function Surface() {
           >
             <DateHud />
           </View>
+          <If when={emptySignal()}>
+            <View
+              style={{
+                position: "absolute",
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+                alignItems: "center",
+                justifyContent: "center",
+                pointerEvents: "none",
+              }}
+            >
+              <Text style={{ fontSize: 13, color: token("text-muted") }}>
+                {strings(langSignal()).empty}
+              </Text>
+            </View>
+          </If>
+          <PhotoViewer />
           <LiveRegion />
+          <PerformanceOverlay />
         </View>
       </View>
     </View>

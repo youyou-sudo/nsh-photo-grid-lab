@@ -23,6 +23,24 @@ nsh test                 # App.test.tsx + src/**/*.test.ts
 nsh package --target web
 ```
 
+## 平台与发布
+
+| 目标 | 产物 | 说明 |
+| --- | --- | --- |
+| `web` | 静态站点 | Push 到 master 后自动发布到 GitHub Pages（介绍页 + `/app/`） |
+| `linux` | tar.gz / deb / rpm | Release 附件 |
+| `windows` | zip | Release 附件 |
+| `macos` / `ios` / `ios-simulator` | .app | ad hoc 签名，面向本地运行与模拟器，不是商店分发 |
+| `android` | apk | debug 签名，供装机测试 |
+| `tui` | tar.gz | 终端版本 |
+
+发布渠道：
+
+- **Nightly**：master 每次更新滚动重建 `nightly` 预发布。
+- **Stable / Beta**：手动触发 Release 工作流并给出标签，如 `v1.1.0`（正式版）或 `v1.2.0-beta.1`（预发布）。构建从标签对应的提交开始，发布前校验 `nsh.json` 版本与标签一致，附件里带 `SHA256SUMS`。
+- **CI**：Pull Request 上运行测试与 Web 构建。
+
+
 网页演示本地预览（产物在 `demo/app/`，不提交）：
 
 ```powershell
@@ -35,7 +53,12 @@ python -m http.server 8000     # http://localhost:8000/demo/
 ```text
 App.tsx          入口：桌面开窗，手机全屏
 src/grid/        缩放与渲染：constants / state / photos / layout / frame / engine / Grid.tsx
-src/ui/          外壳与浮层：Surface / Header / ZoomDock / DateHud / GestureHint / …
+src/grid/input/  捏合与滚轮的输入换算
+src/grid/motion/ 速度追踪与惯性滑行
+src/grid/control/ drops 恢复与缩放控制
+src/ui/          外壳与浮层：Surface / Header / ZoomDock / DateHud / DatePicker / PhotoViewer / GestureHint / …
+src/debug/       开发期性能采样与浮层
+src/motion/      动效策略：减少动态效果、过渡时长
 src/i18n.ts      中英字符串
 assets/photos/   28 张素材，确定性拼成 864 条记录
 icon.png         应用图标，`python tools/make-icon.py` 生成
